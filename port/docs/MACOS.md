@@ -47,7 +47,11 @@ cfg=$(mktemp -d)
 
 Run the interactive parts one at a time; it is normal for an unattended runner without a logged-in console to fail the wallpaper check. Report **BLOCKED** in that case, not PASS. A preview is an ordinary window with local events. It works independently of desktop attachment but still requires a graphical session and a compatible GPU.
 
-An independent native host smoke can also be run on a **logged-in test Mac**, even if no compatible Metal device is available. It briefly shows only its own click-through background window; it reads WindowServer metadata for that one window and never reads pixels. A lower, invalid window level is then injected into the test window and the guard must hide it. Exit 77 = no GUI session; do not convert it to a simulated pass.
+An independent native host smoke can also be run on an **isolated logged-in test Mac**, even if no compatible Metal device is available. It briefly shows its own click-through background window. It queries only the candidate WindowServer ID, verifies the returned ID and owner PID, and never reads pixels or enumerates other windows. A bounded one-second observation period allows AppKit/WindowServer state to settle while checking for actual focus theft, loss of input transparency, or incorrect layer. A lower, invalid window level is then injected into the test window and the guard must hide it.
+
+- Exit 0: native guards, two final matching onscreen WindowServer-layer observations, an unchanged known external foreground compared to the pre-launch baseline, and fail-closed withdrawal all verified.
+- Exit 1: actual failed guard, observed activation/key/foreground of the test process, or observed incorrect layer of its confirmed WindowServer window. The diagnostic identifies which, and later good samples cannot erase a witnessed failure.
+- Exit 77: no suitable GUI session or independent evidence incomplete (e.g. unmatched window ID, unavailable layer/onscreen metadata, missing or changing foreground baseline). **BLOCKED, not PASS.** This is not sufficient to certify desktop mode. Report any packaged binary as experimental and use preview only until tested.
 
 ```sh
 scratch=$(mktemp -d)
@@ -56,6 +60,15 @@ xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_host_smoke.m \
   -framework Foundation -framework CoreFoundation -o "$scratch/host-smoke"
 "$scratch/host-smoke"
 ```
+
+The evidence decision policy has a separate platform-independent regression fixture. It covers late/missing observations, stale last samples, real unsafe observations, activation/key transitions and changed/missing baseline:
+
+```sh
+cc -std=c17 -Wall -Wextra -Werror port/tools/test_macos_host_smoke_policy.c -o "$scratch/host-policy-test"
+"$scratch/host-policy-test"
+```
+
+Why the metadata probe uses a specific ID: Apple's [IncludingWindow option](https://developer.apple.com/documentation/coregraphics/cgwindowlistoption/optionincludingwindow) is not meaningful in isolation, and [NSWindow.windowNumber](https://developer.apple.com/documentation/appkit/nswindow/windownumber) is a local window-device number, not a guaranteed WindowServer ID. The fixture therefore uses [CGWindowListCreateDescriptionFromArray](https://developer.apple.com/documentation/coregraphics/cgwindowlistcreatedescriptionfromarray(_:)) and confirms identity. It makes no claim when correspondence cannot be established.
 
 | Check on target Mac | Expected result |
 |---|---|
