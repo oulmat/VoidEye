@@ -15,6 +15,7 @@ typedef struct {
     unsigned hidden_matches;
     bool seen_hidden_mismatch;
     bool full_frame;
+    unsigned order_retries;
 } VERevealGate;
 typedef struct {
     bool have_layer, have_alpha, layer_matches;
@@ -25,6 +26,40 @@ static inline VERevealGate ve_gate_begin(double now) {
 }
 static inline bool ve_gate_probe_due(const VERevealGate *g,double now) {
     return now>=g->not_before;
+}
+// Ordered-out is not evidence that the window is unsafe to stage: a fully
+// transparent native window can disappear from the onscreen list. Only
+// retry after the caller validates every local safety invariant, at most
+// twice under the ORIGINAL staging deadline. No missed observation can
+// contribute a match. Never retry a known wrong layer or nonzero alpha.
+enum { VE_ORDER_WAIT=0, VE_ORDER_RETRY=1, VE_ORDER_FAIL=-1 };
+static inline bool ve_gate_order_transition(VERevealGate *g,double now) {
+    if (g->phase!=VE_GATE_HIDDEN || now>=g->deadline) {
+        g->phase=VE_GATE_UNSAFE;
+        return false;
+    }
+    // Both order-out and an unsolicited order-in invalidate the previous
+    // matching sample. Wait through the transaction before new evidence.
+    g->hidden_matches=0;
+    if (g->not_before<now+.2) g->not_before=now+.2;
+    return true;
+}
+static inline int ve_gate_order_out(VERevealGate *g,VERevealObservation o,double now) {
+    if (g->phase!=VE_GATE_HIDDEN || (o.have_alpha && o.alpha!=0) ||
+        (o.have_layer && !o.layer_matches) || now>=g->deadline) {
+        g->phase=VE_GATE_UNSAFE;
+        return VE_ORDER_FAIL;
+    }
+    if (!ve_gate_probe_due(g,now)) return VE_ORDER_WAIT;
+    if (g->order_retries>=2) {
+        g->phase=VE_GATE_UNSAFE;
+        return VE_ORDER_FAIL;
+    }
+    ++g->order_retries;
+    g->full_frame=false;
+    g->hidden_matches=0;
+    g->not_before=now+.2;
+    return VE_ORDER_RETRY;
 }
 static inline int ve_gate_step(VERevealGate *g, VERevealObservation o, double now) {
     if (g->phase < 0) return g->phase;

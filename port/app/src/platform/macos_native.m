@@ -23,6 +23,7 @@ static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
     VERevealGate gate;
     double nextProbe;
     BOOL retriedLevel;
+    BOOL lastOrderedOut;
     char failure[512];
 }
 @end
@@ -258,8 +259,9 @@ int ve_mac_show(void *handle) {
             // Do NOT use makeKeyAndOrderFront, activateIgnoringOtherApps, native fullscreen
             // or normal/floating levels. Order only within the validated desktop level.
             [w orderFrontRegardless];
-            if (!w.isVisible || w.isKeyWindow || !safeWindow(w, screen, NO) ||
-                ![w.screen.deviceDescription[@"NSScreenNumber"] isEqualToNumber:display]) {
+            NSNumber *orderedDisplay=w.screen.deviceDescription[@"NSScreenNumber"];
+            if (w.isKeyWindow || !safeWindow(w, screen, NO) ||
+                (orderedDisplay && ![orderedDisplay isEqualToNumber:display])) {
                 withdraw(w,state,VE_GATE_UNSAFE);
                 return 8;
             }
@@ -297,8 +299,9 @@ int ve_mac_healthy(void *handle) {
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d missing native attachment identity",phase);
             if (w.isKeyWindow || NSApp.isActive)
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d wallpaper child acquired focus (key=%d active=%d)",phase,w.isKeyWindow,NSApp.isActive);
-            if (!w.isVisible)
-                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit ordered the wallpaper window out",phase);
+            const BOOL orderedOut=!w.isVisible;
+            if (orderedOut && phase!=VE_GATE_HIDDEN)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit ordered the revealed wallpaper window out",phase);
             if (!w.ignoresMouseEvents)
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit click-through disabled unexpectedly",phase);
             if (w.level!=level.integerValue)
@@ -309,7 +312,23 @@ int ve_mac_healthy(void *handle) {
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d drawable view exists=%d hidden=%d expected hidden=%d",
                     phase,w.contentView!=nil,w.contentView.hidden,wantHidden);
             NSNumber *actualDisplay=screen.deviceDescription[@"NSScreenNumber"];
-            if (!screen || ![actualDisplay isEqualToNumber:wanted])
+            if (orderedOut) {
+                // An actually ordered-out NSWindow can have no current screen.
+                // Use the explicitly pinned display, never another monitor.
+                // If AppKit reports a different current screen, still fail.
+                if (NSApp.isHidden || w.isMiniaturized)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,
+                        "phase=%d ordered out while app hidden=%d minimized=%d; no automatic recovery",
+                        phase,NSApp.isHidden,w.isMiniaturized);
+                if (actualDisplay && ![actualDisplay isEqualToNumber:wanted])
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,
+                        "phase=%d ordered-out window changed display (actual=%u expected=%u)",
+                        phase,actualDisplay.unsignedIntValue,wanted.unsignedIntValue);
+                screen=screenWithID(wanted.unsignedIntValue);
+                if (!screen)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d ordered-out display %u no longer active",
+                        phase,wanted.unsignedIntValue);
+            } else if (!screen || ![actualDisplay isEqualToNumber:wanted])
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d selected display changed (actual=%u expected=%u, screen=%d)",
                     phase,actualDisplay.unsignedIntValue,wanted.unsignedIntValue,screen!=nil);
             const NSRect expectedFrame=state->gate.full_frame ? screen.frame : stagingFrame(screen.frame);
@@ -320,7 +339,7 @@ int ve_mac_healthy(void *handle) {
                     state->gate.full_frame);
             const double now = NSProcessInfo.processInfo.systemUptime;
             NSNumber *next = objc_getAssociatedObject(w, &veNextRegistryCheckKey);
-            if (now >= next.doubleValue) {
+            if (orderedOut || now >= next.doubleValue) {
                 if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory)
                     return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d activation policy changed (%ld)",phase,(long)NSApp.activationPolicy);
                 if (ve_mac_session()!=0)
@@ -332,6 +351,47 @@ int ve_mac_healthy(void *handle) {
                         "phase=%d desktop policy invalid (collection=0x%lx style=0x%lx layer=%ld)",
                         phase,(unsigned long)w.collectionBehavior,(unsigned long)w.styleMask,(long)w.level);
                 objc_setAssociatedObject(w, &veNextRegistryCheckKey, @(now + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (phase==VE_GATE_HIDDEN && orderedOut!=state->lastOrderedOut) {
+                if (!ve_gate_order_transition(&state->gate,now))
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d transparent staging ordering changed after original deadline (retries=%u)",
+                        phase,state->gate.order_retries);
+                state->lastOrderedOut=orderedOut;
+                state->nextProbe=fmax(state->nextProbe,state->gate.not_before);
+            }
+            if (orderedOut) {
+                // Safe native staging only. Do not query before a genuine
+                // event-loop/WindowServer transaction interval has elapsed.
+                if (now>=state->gate.deadline)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d transparent staging stayed ordered out until deadline (retries=%u)",
+                        phase,state->gate.order_retries);
+                if (now<state->nextProbe || !ve_gate_probe_due(&state->gate,now)) return YES;
+                VEServerEvidence e=ve_server_evidence(w,level.integerValue);
+                const int recovery=ve_gate_order_out(&state->gate,e.obs,now);
+                if (recovery==VE_ORDER_FAIL)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,
+                        "phase=%d ordered-out stage cannot safely retry (retries=%u layer=%ld known=%d expected=%ld alpha=%g known=%d): %s",
+                        phase,state->gate.order_retries,(long)e.layer,(int)e.obs.have_layer,
+                        (long)level.integerValue,e.obs.alpha,(int)e.obs.have_alpha,e.reason);
+                if (recovery==VE_ORDER_WAIT) return YES;
+                // A missing server record for an offscreen window is not a
+                // pass; it permits only the same safe 1-point, contentless
+                // alpha-zero staging operation as initial order. Restart all
+                // independent evidence. Never re-order a full-size drawable.
+                [w setFrame:stagingFrame(screen.frame) display:NO];
+                if (!safeWindow(w,screen,NO) || w.alphaValue!=0 || !w.contentView.hidden ||
+                    w.isKeyWindow || NSApp.isActive)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d ordered-out retry could not stage a safe tiny hidden window",phase);
+                [w orderFrontRegardless];
+                NSNumber *restagedDisplay=w.screen.deviceDescription[@"NSScreenNumber"];
+                if (!safeWindow(w,screen,NO) || w.alphaValue!=0 || !w.contentView.hidden ||
+                    w.isKeyWindow || NSApp.isActive ||
+                    (restagedDisplay && ![restagedDisplay isEqualToNumber:wanted]))
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d ordered-out retry violated transparent desktop policy",phase);
+                state->nextProbe=state->gate.not_before;
+                fprintf(stderr,"macOS desktop: transparent stage ordered out; tiny hidden retry %u/2, full proof reset.\n",
+                    state->gate.order_retries);
+                return YES;
             }
             return advanceReveal(w,state,now) ? 1 : 0;
         } @catch (NSException *exception) {
