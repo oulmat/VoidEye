@@ -1,0 +1,8 @@
+target/
+.tools/
+dist/
+*.local.json
+VoidEye.json
+config.json
+presets.json
+*.zip
