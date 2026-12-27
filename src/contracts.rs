@@ -268,7 +268,21 @@ pub enum MaterialMode {
 }
 impl MaterialMode {
     pub const ALL:[Self;10]=[Self::Native,Self::Ascii,Self::Braille,Self::DotMatrix,Self::Stripes,Self::Hatch,Self::Pixel,Self::Halftone,Self::Contour,Self::Scanlines];
-    pub fn name(self)->&'static str { i18n::tr(match self { Self::Native=>"Авторский",Self::Ascii=>"ASCII",Self::Braille=>"Брайль 2×4",Self::DotMatrix=>"Точечная матрица",Self::Stripes=>"Полосы",Self::Hatch=>"Штриховка",Self::Pixel=>"Пиксельный растр",Self::Halftone=>"Полутоновая печать",Self::Contour=>"Контуры",Self::Scanlines=>"Скан-строки" }) }
+    pub fn name(self) -> &'static str {
+        use i18n::TextId;
+        i18n::tr(match self {
+            Self::Native => TextId::MaterialNative,
+            Self::Ascii => TextId::MaterialAscii,
+            Self::Braille => TextId::MaterialBraille,
+            Self::DotMatrix => TextId::MaterialDotMatrix,
+            Self::Stripes => TextId::MaterialStripes,
+            Self::Hatch => TextId::MaterialHatch,
+            Self::Pixel => TextId::MaterialPixel,
+            Self::Halftone => TextId::MaterialHalftone,
+            Self::Contour => TextId::MaterialContour,
+            Self::Scanlines => TextId::MaterialScanlines,
+        })
+    }
 }
 /// Regions: iris=1, sclera=2, lids=4, pupil rim=8, glint=16.
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]

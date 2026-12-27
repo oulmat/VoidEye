@@ -24,12 +24,12 @@ pub(super) const RESET_M: i32 = 237;
 pub(super) const RESET_LOOK: i32 = 238;
 const VARIANTS: i32 = 239;
 pub(super) const REGION: i32 = 240;
-const REGION_LABELS: [&str; 5] = ["Радужка", "Склера", "Веки", "Край зрачка", "Блики"];
-const POSES: [(PreviewPose, &str); 4] = [
-    (PreviewPose::Center, "АНФАС"),
-    (PreviewPose::Side, "ПОВОРОТ"),
-    (PreviewPose::Idle, "ПОКОЙ"),
-    (PreviewPose::Stress, "СТРЕСС"),
+const REGION_LABELS: [TextId; 5] = [TextId::RegionIris, TextId::RegionSclera, TextId::RegionEyelids, TextId::RegionPupilRim, TextId::RegionHighlights];
+const POSES: [(PreviewPose, TextId); 4] = [
+    (PreviewPose::Center, TextId::PoseFront),
+    (PreviewPose::Side, TextId::PoseSide),
+    (PreviewPose::Idle, TextId::PoseIdle),
+    (PreviewPose::Stress, TextId::PoseStress),
 ];
 pub(super) struct Studio {
     pub(super) pose: PreviewPose,
@@ -106,7 +106,7 @@ impl Ui {
             .map(|d| d.name)
             .or_else(|| self.active_pack().map(|p| p.name.as_str()))
             .or(self.draft.eye_pack.as_deref())
-            .unwrap_or(tr("Глаз"))
+            .unwrap_or(tr(TextId::Eye))
     }
     fn supports_material(&self) -> bool {
         if Design::selected(&self.draft).is_some() {
@@ -220,7 +220,7 @@ impl Ui {
             .map_or(-1, |i| i as i32);
         // === STICKY/PINNED TOP DECK (never scrolls out of view!) ===
         unsafe {
-            self.pinned_label(700 + EYE_SELECTOR, tr("ОБРАЗ"), 0, 11, 6)?;
+            self.pinned_label(700 + EYE_SELECTOR, tr(TextId::TabLook), 0, 11, 6)?;
             let h_sel = self.field_in(
                 self.pinned,
                 EYE_SELECTOR,
@@ -258,7 +258,7 @@ impl Ui {
                 self.pinned,
                 PREVIEW,
                 w!("STATIC"),
-                tr("Кадр выбранного глаза"),
+                tr(TextId::SelectedPreview),
                 0x000D,
                 false,
                 0,
@@ -273,7 +273,7 @@ impl Ui {
                     self.pinned,
                     POSE + i as i32,
                     w!("BUTTON"),
-                    tr(s),
+                    tr(*s),
                     BS_OWNERDRAW as u32,
                     true,
                     l,
@@ -283,7 +283,7 @@ impl Ui {
                     true,
                 )?;
             }
-            for (i, s) in [tr("ОПТИКА"), tr("ФАКТУРА"), tr("ДВИЖЕНИЕ"), tr("ПЕРЕНОС")]
+            for (i, s) in [tr(TextId::TabOptics), tr(TextId::TabTexture), tr(TextId::TabMotion), tr(TextId::TabTransfer)]
                 .iter()
                 .enumerate()
             {
@@ -307,11 +307,11 @@ impl Ui {
         match self.state.studio_section.get() {
             0 => {
                 // ОПТИКА
-                self.group(tr("-- 01 // ОПТИКА И ГЕОМЕТРИЯ ----------------"), 6)?;
+                self.group(tr(TextId::SectionOptics), 6)?;
                 let hex_lbl = if self.hex_input != hex(self.saved.color) {
-                    tr("Цвет · HEX *")
+                    tr(TextId::ColorHexDirty)
                 } else {
-                    tr("Цвет · HEX")
+                    tr(TextId::ColorHex)
                 };
                 self.edit(HEX, hex_lbl, &self.hex_input.clone(), 36, false)?;
                 let mut y = 72;
@@ -321,7 +321,7 @@ impl Ui {
                 }
                 self.label(
                     252,
-                    tr("Изменения цвета и масштаба сразу видны в превью выше."),
+                    tr(TextId::HintLiveColorScale),
                     0,
                     100,
                     y + 6,
@@ -342,19 +342,19 @@ impl Ui {
                 if !supported {
                     self.label(
                         3410,
-                        tr("[v1 LOCKED]  Eye Pack v1 — только авторский шейдер."),
+                        tr(TextId::HintLegacyPackShader),
                         0,
                         100,
                         38,
                     )?;
                     self.label(
                         252,
-                        tr("Этот пакет не поддерживает замену материала / фактуры."),
+                        tr(TextId::ErrPackMaterialLocked),
                         0,
                         100,
                         70,
                     )?;
-                    self.button(VARIANTS, tr("[ ПРОФИЛИ И ПАКЕТЫ ]"), 0, 100, 108)?;
+                    self.button(VARIANTS, tr(TextId::ButtonProfilesAndPacks), 0, 100, 108)?;
                     self.form.extent = 152;
                     return Ok(());
                 }
@@ -362,22 +362,22 @@ impl Ui {
                 self.combo(
                     MATERIAL,
                     if self.draft.material.mode != self.saved.material.mode {
-                        tr("Рисунок *")
+                        tr(TextId::PatternDirty)
                     } else {
-                        tr("Рисунок")
+                        tr(TextId::Pattern)
                     },
                     &modes,
                     self.draft.material.mode as i32,
                     36,
                 )?;
                 let mut accents = modes;
-                accents[0] = tr("Без акцента").into();
+                accents[0] = tr(TextId::NoAccent).into();
                 self.combo(
                     ACCENT,
                     if self.draft.material.accent != self.saved.material.accent {
-                        tr("Второй слой *")
+                        tr(TextId::AccentLayerDirty)
                     } else {
-                        tr("Второй слой")
+                        tr(TextId::AccentLayer)
                     },
                     &accents,
                     self.draft.material.accent as i32,
@@ -388,12 +388,12 @@ impl Ui {
                 {
                     self.label(
                         252,
-                        tr("Выберите фактуру или быструю пробу поверх авторской графики."),
+                        tr(TextId::HintSampleTexture),
                         0,
                         100,
                         112,
                     )?;
-                    self.group(tr("-- БЫСТРЫЕ ПРОБЫ ----------------------------"), 148)?;
+                    self.group(tr(TextId::SectionQuickSamples), 148)?;
                     for (i, mode) in SAMPLES.into_iter().enumerate() {
                         let l = i as i32 * 34;
                         self.button(SWATCH + i as i32, mode.name(), l, l + 32, 180)?;
@@ -405,9 +405,9 @@ impl Ui {
                 self.button(
                     COLLAPSE + 1,
                     if self.studio.geom_open {
-                        tr("[▾]  ГЕОМЕТРИЯ УЗОРА (сетка, плотность, угол)")
+                        tr(TextId::FoldGeometryOpen)
                     } else {
-                        tr("[▸]  ГЕОМЕТРИЯ УЗОРА (сетка, плотность, угол)")
+                        tr(TextId::FoldGeometryClosed)
                     },
                     0,
                     100,
@@ -422,12 +422,12 @@ impl Ui {
                     self.check(9, y, 0, 100)?;
                     y += 36;
                 }
-                self.group(tr("-- ТОН И АНИМАЦИЯ УЗОРА ---------------------"), y)?;
+                self.group(tr(TextId::SectionPatternTone), y)?;
                 y += 32;
                 let tint_lbl = if self.studio.tint != hex(self.saved.material.tint) {
-                    tr("Оттенок · HEX *")
+                    tr(TextId::TintHexDirty)
                 } else {
-                    tr("Оттенок · HEX")
+                    tr(TextId::TintHex)
                 };
                 self.edit(TINT_HEX, tint_lbl, &self.studio.tint.clone(), y, false)?;
                 y += 36;
@@ -435,7 +435,7 @@ impl Ui {
                     self.range(i, y)?;
                     y += 34;
                 }
-                self.group(tr("-- ОБЛАСТИ НАНЕСЕНИЯ ------------------------"), y)?;
+                self.group(tr(TextId::SectionRegions), y)?;
                 y += 32;
                 for (i, s) in REGION_LABELS.iter().enumerate() {
                     let l = (i % 2) as i32 * 50;
@@ -443,7 +443,7 @@ impl Ui {
                         let h = self.field(
                             REGION + i as i32,
                             w!("BUTTON"),
-                            tr(s),
+                            tr(*s),
                             BS_AUTOCHECKBOX as u32,
                             true,
                             l,
@@ -463,7 +463,7 @@ impl Ui {
             }
             2 => {
                 // ДВИЖЕНИЕ (кинематика + сигнал + раскрываемые Перспектива/Покой и Клики)
-                self.group(tr("-- 01 // КИНЕМАТИКА И СИГНАЛ ----------------"), 6)?;
+                self.group(tr(TextId::SectionMotion), 6)?;
                 let mut y = 36;
                 for i in [4, 5, 6, 7, 8, 9, 10] {
                     self.range(i, y)?;
@@ -487,9 +487,9 @@ impl Ui {
                 self.button(
                     COLLAPSE + 2,
                     if self.studio.persp_open {
-                        tr("[▾]  ПЕРСПЕКТИВА, ЖИВОЙ ПОКОЙ И СОН")
+                        tr(TextId::FoldPerspectiveOpen)
                     } else {
-                        tr("[▸]  ПЕРСПЕКТИВА, ЖИВОЙ ПОКОЙ И СОН")
+                        tr(TextId::FoldPerspectiveClosed)
                     },
                     0,
                     100,
@@ -503,7 +503,7 @@ impl Ui {
                             y += 33;
                         }
                     } else {
-                        self.label(252, tr("[v1 LOCKED]  Геометрия задана пакетом."), 0, 100, y)?;
+                        self.label(252, tr(TextId::HintLegacyPackGeometry), 0, 100, y)?;
                         y += 30;
                     }
                     self.check(10, y, 0, 100)?;
@@ -522,9 +522,9 @@ impl Ui {
                 self.button(
                     COLLAPSE + 3,
                     if self.studio.clicks_open {
-                        tr("[▾]  РЕАКЦИЯ НА КЛИКИ (сила, дрожь, сброс)")
+                        tr(TextId::FoldClicksOpen)
                     } else {
-                        tr("[▸]  РЕАКЦИЯ НА КЛИКИ (сила, дрожь, сброс)")
+                        tr(TextId::FoldClicksClosed)
                     },
                     0,
                     100,
@@ -543,8 +543,8 @@ impl Ui {
             }
             _ => {
                 // ПЕРЕНОС И СБРОС
-                self.group(tr("-- 01 // ПЕРЕНОС ФАКТУРЫ И ПРОФИЛИ ----------"), 6)?;
-                self.button(VARIANTS, tr("[ > ]  ОТКРЫТЬ ПРОФИЛИ И EYE PACKS"), 0, 100, 38)?;
+                self.group(tr(TextId::SectionTransfer), 6)?;
+                self.button(VARIANTS, tr(TextId::ButtonOpenProfilesAndPacks), 0, 100, 38)?;
                 let mut y = 82;
                 if supported {
                     let targets = self.copy_targets();
@@ -556,17 +556,17 @@ impl Ui {
                         self.studio.copy_key = Some(targets[selected].0.clone());
                         self.combo(
                             TARGET,
-                            tr("Куда перенести"),
+                            tr(TextId::CopyTarget),
                             &targets.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
                             selected as i32,
                             y,
                         )?;
                         y += 38;
-                        self.button(COPY, tr("[ СКОПИРОВАТЬ ТОЛЬКО ФАКТУРУ ]"), 0, 100, y)?;
+                        self.button(COPY, tr(TextId::ButtonCopyTexture), 0, 100, y)?;
                         y += 44;
                     }
                 }
-                self.group(tr("-- 02 // ВОССТАНОВЛЕНИЕ ОБРАЗА --------------"), y)?;
+                self.group(tr(TextId::SectionRestoreLook), y)?;
                 y += 32;
                 if supported {
                     self.button(RESET_M, self.reset_text(RESET_M), 0, 100, y)?;
@@ -574,7 +574,7 @@ impl Ui {
                 }
                 self.label(
                     252,
-                    tr("Кнопка сброса в закреплённой шапке сбрасывает только текущий образ."),
+                    tr(TextId::HintResetLook),
                     0,
                     100,
                     y,
@@ -586,11 +586,11 @@ impl Ui {
     }
     pub(super) fn reset_text(&self, id: i32) -> &'static str {
         if self.studio.reset_confirm == id {
-            tr("[ ! ] ПОДТВЕРДИТЬ")
+            tr(TextId::ButtonConfirm)
         } else if id == RESET_M {
-            tr("[ СБРОСИТЬ ФАКТУРУ ]")
+            tr(TextId::ButtonResetTexture)
         } else {
-            tr("[ СБРОСИТЬ ОБРАЗ ]")
+            tr(TextId::ButtonResetLook)
         }
     }
     pub(super) fn cancel_look_reset(&mut self) {
@@ -612,7 +612,7 @@ impl Ui {
     fn confirm_look_reset(&mut self) {
         if self.studio.reset_confirm != RESET_LOOK {
             self.studio.reset_confirm = RESET_LOOK;
-            self.status(tr("Ещё раз: только настройки выбранного глаза."));
+            self.status(tr(TextId::ConfirmResetSelected));
         } else {
             self.studio.reset_confirm = 0;
             // Reset the local per-eye draft with the exact same defaults as the
@@ -623,7 +623,7 @@ impl Ui {
             self.studio.tint = hex(self.draft.material.tint);
             self.studio.reset_pending = Some(self.draft.design_key());
             self.commands.push(UiCommand::ResetCurrentLook);
-            self.status(tr("Восстановление исходного образа…"));
+            self.status(tr(TextId::RestoringLook));
             self.request_preview();
         }
         self.repaint_reset_buttons();
@@ -776,7 +776,7 @@ impl Ui {
                 self.commands.push(UiCommand::ResetMaterial);
             } else {
                 self.studio.reset_confirm = id;
-                self.status(tr("Ещё раз для подтверждения. Другие образы не изменятся."));
+                self.status(tr(TextId::ConfirmResetAppearance));
             }
             self.repaint_reset_buttons();
             return true;

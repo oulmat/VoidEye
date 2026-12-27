@@ -274,31 +274,31 @@ impl Drop for State {
     }
 }
 // 5 consolidated console modules (replacing the 8 fragmented pages)
-pub(super) const NAV: [(&str, &str, &str); 5] = [
+pub(super) const NAV: [(TextId, TextId, TextId); 5] = [
     (
-        "[01] ОБРАЗЫ",
-        "ОБРАЗЫ",
-        "Каталог GPU-превью. Клик сразу применяет образ.",
+        TextId::NavLooks,
+        TextId::TitleLooks,
+        TextId::IntroLooks,
     ),
     (
-        "[02] РЕДАКТОР",
-        "РЕДАКТОР ОБРАЗА",
-        "Закреплённое превью. Живое обновление настроек.",
+        TextId::NavEditor,
+        TextId::TitleEditor,
+        TextId::IntroEditor,
     ),
     (
-        "[03] ПРОФИЛИ",
-        "ПРОФИЛИ И ПАКЕТЫ",
-        "Локальные Eye Packs и сохранённые пресеты.",
+        TextId::NavProfiles,
+        TextId::TitleProfiles,
+        TextId::IntroProfiles,
     ),
     (
-        "[04] СИСТЕМА",
-        "СИСТЕМА И ВЫВОД",
-        "Режим GPU, лимит FPS, экраны и интеграция Windows.",
+        TextId::NavSystem,
+        TextId::TitleSystem,
+        TextId::IntroSystem,
     ),
     (
-        "[05] МОНИТОР",
-        "ТЕЛЕМЕТРИЯ ПРОЦЕССА",
-        "Живые показатели рендера, памяти и экранов.",
+        TextId::NavMonitor,
+        TextId::TitleTelemetry,
+        TextId::IntroTelemetry,
     ),
 ];
 unsafe fn paint_main(s: &State, h: HWND, dc: HDC) {
@@ -331,7 +331,7 @@ unsafe fn paint_main(s: &State, h: HWND, dc: HDC) {
     text_at(
         dc,
         r(box_pad + 8, 39, rail - box_pad * 2 - 16, 18),
-        tr("КОНСОЛЬ v2"),
+        tr(TextId::ConsoleVersion),
         f.mono,
         a,
         l,
@@ -339,16 +339,16 @@ unsafe fn paint_main(s: &State, h: HWND, dc: HDC) {
     text_at(
         dc,
         r(14, 78, rail - 28, 16),
-        tr("-- МОДУЛИ --------"),
+        tr(TextId::SectionModules),
         f.mono,
         FAINT,
         l,
     );
     fill(dc, r(12, h - 54, rail - 24, 1), LINE);
     let live = if s.paused.get() {
-        tr("[ ] ПАУЗА")
+        tr(TextId::BadgePaused)
     } else {
-        tr("[●] АКТИВНО")
+        tr(TextId::BadgeActive)
     };
     text_at(
         dc,
@@ -364,7 +364,7 @@ unsafe fn paint_main(s: &State, h: HWND, dc: HDC) {
     let active_name = s
         .selected
         .get()
-        .map_or(tr("ПАКЕТ ГЛАЗА"), |d| d.name)
+        .map_or(tr(TextId::BadgeEyePack), |d| d.name)
         .to_uppercase();
     let dirty_tag = if s.dirty.get() { "   [MOD *]" } else { "" };
     text_at(
@@ -389,15 +389,15 @@ unsafe fn paint_main(s: &State, h: HWND, dc: HDC) {
     let (badge, label, col) = if !status.is_empty() {
         ("[INFO]", status.as_str(), if s.dirty.get() { a } else { MUTED })
     } else if s.dirty.get() {
-        ("[MOD*]", tr("Есть несохранённые правки (*)"), a)
+        ("[MOD*]", tr(TextId::StatusUnsaved), a)
     } else if page == CATALOG {
         if s.paused.get() {
-            ("[HOLD]", tr("Выбор сохранён. Обои обновятся после паузы."), MUTED)
+            ("[HOLD]", tr(TextId::StatusWallpaperPaused), MUTED)
         } else {
-            ("[ OK ]", tr("Смена образа применяется мгновенно."), MUTED)
+            ("[ OK ]", tr(TextId::StatusLookApplied), MUTED)
         }
     } else {
-        ("[ OK ]", tr("Состояние синхронизировано с рендерером."), MUTED)
+        ("[ OK ]", tr(TextId::StatusSynced), MUTED)
     };
     let footer_w = if s.dirty.get() {
         (width - 252).max(0)
@@ -413,13 +413,13 @@ unsafe fn paint_preview(s: &State, d: &DRAWITEMSTRUCT) {
     let fonts = s.fonts.borrow();
     let title = if s.page.get() == STUDIO {
         [
-            tr("GPU-ПРЕВЬЮ  ::  [ АНФАС ]"),
-            tr("GPU-ПРЕВЬЮ  ::  [ ПОВОРОТ ]"),
-            tr("GPU-ПРЕВЬЮ  ::  [ ПОКОЙ ]"),
-            tr("GPU-ПРЕВЬЮ  ::  [ СТРЕСС ]"),
+            tr(TextId::PreviewFront),
+            tr(TextId::PreviewSide),
+            tr(TextId::PreviewIdle),
+            tr(TextId::PreviewStress),
         ][s.preview_pose.get().min(3)]
     } else {
-        tr("GPU-ПРЕВЬЮ  ::  [ ШЕЙДЕР ]")
+        tr(TextId::PreviewShader)
     };
     frame.paint(d.hDC, d.rcItem, &fonts, s.dpi.get(), title);
 }
@@ -503,7 +503,7 @@ unsafe fn draw_btn(s: &State, d: &DRAWITEMSTRUCT) {
             }
             preview::Preview::Waiting => text_at(dc, canvas, "[ ... ]", font.mono, FAINT, style),
             preview::Preview::Unavailable => {
-                text_at(dc, canvas, tr("[ НЕТ КАДРА ]"), font.mono, MUTED, style)
+                text_at(dc, canvas, tr(TextId::EmptyFrame), font.mono, MUTED, style)
             }
         }
         fill(dc, rect(box_rect.left, canvas.bottom, box_rect.right - box_rect.left, 1), edge);

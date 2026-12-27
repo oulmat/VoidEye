@@ -1,6 +1,6 @@
 //! Opt-in local HLSL packs. Discovery only parses bounded manifests; no shader compilation
 //! or filesystem polling in the render loop. No includes, plug-in DLLs, scripts or network.
-use crate::contracts::i18n::{lfmt, tr};
+use crate::contracts::i18n::{lfmt, tr, TextId};
 use crate::contracts::{Design, EyePackInfo};
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
@@ -49,7 +49,7 @@ impl Packs {
             .to_ascii_uppercase()
             .starts_with(r"\\?\UNC\")
         {
-            return Err(tr("Папка наборов должна быть на локальном диске.").into());
+            return Err(tr(TextId::ErrPackNonlocal).into());
         }
         let root = base.join("eyes");
         if create {
@@ -89,17 +89,17 @@ impl Packs {
     }
     fn metadata(&self, root: &Path, id: &str) -> Result<(PathBuf, Manifest), String> {
         if !valid_id(id) {
-            return Err(tr("Недопустимый идентификатор набора.").into());
+            return Err(tr(TextId::ErrPackId).into());
         }
         let dir = dir_under(root, &root.join(id))?;
         let bytes = read_under(&dir, "manifest.json", MAX_JSON)?;
         let m: Manifest =
             serde_json::from_slice(&bytes).map_err(|e| format!("manifest.json: {e}"))?;
         if m.version != 1 {
-            return Err(tr("Поддерживается только версия набора 1.").into());
+            return Err(tr(TextId::ErrPackVersion).into());
         }
         if !(1..=2).contains(&m.material_abi) {
-            return Err(tr("Поддерживается material_abi 1 или 2.").into());
+            return Err(tr(TextId::ErrPackAbi).into());
         }
         if m.name.trim().is_empty()
             || m.name.chars().count() > 64
@@ -107,11 +107,11 @@ impl Packs {
                 c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
             })
         {
-            return Err(tr("Некорректное имя набора.").into());
+            return Err(tr(TextId::ErrPackName).into());
         }
         if !valid_shader(&m.shader) {
             return Err(
-                tr("Поле shader должно указывать на один локальный файл, например eye.hlsl.").into(),
+                tr(TextId::ErrPackShaderName).into(),
             );
         }
         Ok((dir, m))
@@ -126,16 +126,16 @@ impl Packs {
         if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
             bytes.drain(..3);
         }
-        let txt = std::str::from_utf8(&bytes).map_err(|_| tr("HLSL должен быть текстом UTF-8"))?;
+        let txt = std::str::from_utf8(&bytes).map_err(|_| tr(TextId::ErrShaderEncoding))?;
         if txt.trim().is_empty() || txt.contains('\0') {
-            return Err(tr("Файл HLSL пуст или содержит двоичные данные.").into());
+            return Err(tr(TextId::ErrShaderBinary).into());
         }
         if txt.lines().any(|l| {
             l.trim_start()
                 .strip_prefix('#')
                 .is_some_and(|s| s.trim_start().starts_with("include"))
         }) {
-            return Err(tr("Внешние #include в наборах не поддерживаются.").into());
+            return Err(tr(TextId::ErrPackIncludes).into());
         }
         // D3DCompile also receives a null include handler, including macro-generated includes.
         Ok((bytes, m.material_abi))
@@ -172,18 +172,18 @@ impl Packs {
         if (result.0 as isize) > 32 {
             Ok(())
         } else {
-            Err(tr("Не удалось открыть папку eyes в Проводнике.").into())
+            Err(tr(TextId::ErrOpenPackFolder).into())
         }
     }
 }
 fn dir_under(parent: &Path, path: &Path) -> Result<PathBuf, String> {
     let md = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !md.is_dir() || md.file_attributes() & REPARSE != 0 {
-        return Err(tr("Ссылки и точки повторной обработки в наборах запрещены.").into());
+        return Err(tr(TextId::ErrPackReparse).into());
     }
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
     if path.parent() != Some(parent) {
-        return Err(tr("Путь выходит за пределы папки набора.").into());
+        return Err(tr(TextId::ErrPackEscapes).into());
     }
     Ok(path)
 }
@@ -191,7 +191,7 @@ fn read_under(dir: &Path, name: &str, limit: usize) -> Result<Vec<u8>, String> {
     let path = dir.join(name);
     let canonical = fs::canonicalize(&path).map_err(|e| format!("{name}: {e}"))?;
     if canonical.parent() != Some(dir) {
-        return Err(tr("Файл находится вне папки набора.").into());
+        return Err(tr(TextId::ErrPackFileOutside).into());
     }
     let file: File = OpenOptions::new()
         .read(true)
@@ -208,7 +208,7 @@ fn read_under(dir: &Path, name: &str, limit: usize) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > limit {
-        return Err(tr("Файл слишком большой.").into());
+        return Err(tr(TextId::ErrFileSize).into());
     }
     Ok(bytes)
 }

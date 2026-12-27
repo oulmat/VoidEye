@@ -1,6 +1,6 @@
 //! Presentation preferences live beside the portable EXE, never in the registry.
 //! Only a user click changing the startup toggle touches HKCU.
-use crate::contracts::i18n::{lfmt, tr};
+use crate::contracts::i18n::{lfmt, tr, TextId};
 use crate::contracts::{Config, Design, MaterialSettings, Preset};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -345,9 +345,9 @@ impl Store {
         if key == c.design_key() {
             return Ok(());
         }
-        let next = factory_for_key(c, key).ok_or(tr("Неизвестный образ."))?;
+        let next = factory_for_key(c, key).ok_or(tr(TextId::ErrUnknownLook))?;
         if next.design_key() != key {
-            return Err(tr("Некорректный идентификатор образа.").into());
+            return Err(tr(TextId::ErrLookId).into());
         }
         self.saved
             .looks
@@ -366,7 +366,7 @@ impl Store {
     pub fn save_preset(&mut self, name: &str, c: &Config) -> Result<(), String> {
         let name = valid_name(name)?;
         if self.saved.presets.len() >= 64 && !self.saved.presets.contains_key(name) {
-            return Err(tr("Достигнут лимит в 64 пресета.").into());
+            return Err(tr(TextId::ErrProfileLimit).into());
         }
         self.remember(c);
         let mut s = self.saved.clone();
@@ -382,7 +382,7 @@ impl Store {
             .saved
             .presets
             .get(name)
-            .ok_or(tr("Пресет не найден"))?
+            .ok_or(tr(TextId::ErrProfileMissing))?
             .clone();
         c.language = current.language;
         c.autostart = current.autostart;
@@ -408,7 +408,7 @@ impl Store {
         }
         let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
         if bytes.len() > 2_000_000 {
-            return Err(tr("Настройки превысили 2 МБ; предыдущий файл сохранён.").into());
+            return Err(tr(TextId::ErrConfigSize).into());
         }
         atomic_write(&path, &bytes).map_err(|e| lfmt!("Could not save {path:?}: {e}", "Не удалось сохранить {path:?}: {e}"))?;
         self.saved = s;
@@ -418,7 +418,7 @@ impl Store {
 fn valid_name(s: &str) -> Result<&str, String> {
     let n = s.trim();
     if n.is_empty() || n.chars().count() > 40 || n.chars().any(char::is_control) {
-        Err(tr("Имя пресета: от 1 до 40 видимых символов.").into())
+        Err(tr(TextId::ErrProfileNameLength).into())
     } else {
         Ok(n)
     }
@@ -473,7 +473,7 @@ pub fn autostart_enabled(exe: &Path) -> bool {
 fn startup_value(exe: &Path) -> Result<Vec<u16>, String> {
     use std::os::windows::ffi::OsStrExt;
     if !exe.is_absolute() {
-        return Err(tr("Для автозапуска нужен абсолютный путь").into());
+        return Err(tr(TextId::ErrStartupPath).into());
     }
     let mut v = vec![b'"' as u16];
     v.extend(exe.as_os_str().encode_wide());

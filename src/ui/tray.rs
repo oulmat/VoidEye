@@ -29,7 +29,7 @@ pub(super) unsafe fn set_icon(h: HWND, icon: HICON, add: bool) -> bool {
     n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     n.uCallbackMessage = TRAY_MSG;
     n.hIcon = icon;
-    copy(&mut n.szTip, tr("VoidEye · Обои и настройки"));
+    copy(&mut n.szTip, tr(TextId::TrayTooltip));
     if !Shell_NotifyIconW(NIM_ADD, &n).as_bool() {
         return false;
     }
@@ -40,7 +40,7 @@ pub(super) unsafe fn set_icon(h: HWND, icon: HICON, add: bool) -> bool {
 pub(super) unsafe fn update_tip(h: HWND) {
     let mut n = data(h);
     n.uFlags = NIF_TIP | NIF_SHOWTIP;
-    copy(&mut n.szTip, tr("VoidEye · Обои и настройки"));
+    copy(&mut n.szTip, tr(TextId::TrayTooltip));
     let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 pub(super) unsafe fn message(h: HWND, s: &str) {
@@ -64,16 +64,16 @@ pub(super) unsafe fn popup(h: HWND, paused: bool, c: &Config) -> Option<UiComman
         let v = wide(name);
         let _ = AppendMenuW(menu, flags, id, PCWSTR(v.as_ptr()));
     };
-    item(menu, MF_STRING, 1, tr("Открыть настройки"));
+    item(menu, MF_STRING, 1, tr(TextId::OpenSettings));
     let _ = SetMenuDefaultItem(menu, 1, 0);
     item(
         menu,
         MF_STRING,
         2,
         if paused {
-            tr("Продолжить анимацию")
+            tr(TextId::TrayResumeAnimation)
         } else {
-            tr("Приостановить анимацию")
+            tr(TextId::TrayPauseAnimation)
         },
     );
     for (i, p) in Design::ALL.iter().enumerate() {
@@ -89,7 +89,7 @@ pub(super) unsafe fn popup(h: HWND, paused: bool, c: &Config) -> Option<UiComman
             p.name,
         );
     }
-    item(menu, MF_POPUP, sub.0 as usize, tr("Образ"));
+    item(menu, MF_POPUP, sub.0 as usize, tr(TextId::Look));
     item(menu, MF_SEPARATOR, 0, "");
     item(
         menu,
@@ -100,11 +100,11 @@ pub(super) unsafe fn popup(h: HWND, paused: bool, c: &Config) -> Option<UiComman
                 MF_UNCHECKED
             },
         3,
-        tr("Игровой режим"),
+        tr(TextId::GamingMode),
     );
-    item(menu, MF_STRING, 4, tr("Показатели производительности"));
+    item(menu, MF_STRING, 4, tr(TextId::PerformanceMetrics));
     item(menu, MF_SEPARATOR, 0, "");
-    item(menu, MF_STRING, 5, tr("Выйти из VoidEye"));
+    item(menu, MF_STRING, 5, tr(TextId::TrayExit));
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let _ = SetForegroundWindow(h);

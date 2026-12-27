@@ -1,6 +1,6 @@
 //! Closes to tray; all persistence and renderer changes belong to the runtime.
 //! All HWNDs and their fonts/brushes live and are destroyed on the owner thread.
-use crate::contracts::i18n::{self, lfmt, tr};
+use crate::contracts::i18n::{self, lfmt, tr, TextId};
 use crate::contracts::{
     Language,
     Config, Design, EyePackInfo, MaterialMode, MonitorInfo, PerfSnapshot, PerformanceMode, Preset,
@@ -58,52 +58,52 @@ const MOTION: i32 = 400;
 const FEATURE: i32 = 500;
 const VALUE: i32 = 1000;
 const METRIC: i32 = 2000;
-const SLIDERS: [(&str, f32, f32); 31] = [
-    ("Размер глаза", 0.12, 1.60),
-    ("Положение X", 0., 1.),
-    ("Положение Y", 0., 1.),
-    ("Зрачок", 0.05, 0.95),
-    ("Скорость слежения", 0.1, 3.),
-    ("Инерция", 0., 1.),
-    ("Частота моргания", 0.15, 3.),
-    ("Свечение", 0., 1.),
-    ("Шум", 0., 1.),
-    ("Плотность", 0., 1.),
-    ("Сила глитча", 0., 1.),
-    ("Качество рендера", 0.25, 1.),
-    ("Чувствительность", 0.2, 2.),
-    ("Сужение зрачка", 0., 1.),
-    ("Дрожь", 0., 1.),
-    ("Глитч при клике", 0., 1.),
-    ("Восстановление", 0.3, 3.),
-    ("Шаг сетки", 2., 64.),
-    ("Плотность", 0., 1.),
-    ("Толщина", 0.05, 0.95),
-    ("Угол", -180., 180.),
-    ("Контраст", 0., 2.),
-    ("Смешивание", 0., 1.),
-    ("Доля оттенка", 0., 1.),
-    ("Анимация узора", 0., 1.),
-    ("Глубина", 0., 1.),
-    ("По горизонтали", 0., 55.),
-    ("По вертикали", 0., 45.),
-    ("Сила пульса", 0., 1.),
-    ("Темп", 0.25, 3.),
-    ("Задержка сна", 10., 3600.),
+const SLIDERS: [(TextId, f32, f32); 31] = [
+    (TextId::EyeSize, 0.12, 1.60),
+    (TextId::PositionX, 0., 1.),
+    (TextId::PositionY, 0., 1.),
+    (TextId::Pupil, 0.05, 0.95),
+    (TextId::TrackingSpeed, 0.1, 3.),
+    (TextId::Inertia, 0., 1.),
+    (TextId::BlinkRate, 0.15, 3.),
+    (TextId::Glow, 0., 1.),
+    (TextId::Noise, 0., 1.),
+    (TextId::Density, 0., 1.),
+    (TextId::GlitchStrength, 0., 1.),
+    (TextId::RenderQuality, 0.25, 1.),
+    (TextId::Sensitivity, 0.2, 2.),
+    (TextId::PupilContraction, 0., 1.),
+    (TextId::Shake, 0., 1.),
+    (TextId::ClickGlitch, 0., 1.),
+    (TextId::ClickRecovery, 0.3, 3.),
+    (TextId::GridSpacing, 2., 64.),
+    (TextId::Density, 0., 1.),
+    (TextId::StrokeWidth, 0.05, 0.95),
+    (TextId::Angle, -180., 180.),
+    (TextId::Contrast, 0., 2.),
+    (TextId::Blend, 0., 1.),
+    (TextId::TintMix, 0., 1.),
+    (TextId::PatternAnimation, 0., 1.),
+    (TextId::Depth, 0., 1.),
+    (TextId::TiltHorizontal, 0., 55.),
+    (TextId::TiltVertical, 0., 45.),
+    (TextId::PulseStrength, 0., 1.),
+    (TextId::PulseRate, 0.25, 3.),
+    (TextId::SleepDelay, 10., 3600.),
 ];
-const CHECKS: [&str; 12] = [
-    "Следить за курсором",
-    "Засыпать в покое",
-    "Моргание",
-    "Деформация",
-    "Микродвижения",
-    "Глитч",
-    "Игровой режим: пауза за игрой",
-    "Запускать при входе в Windows",
-    "Реагировать на левый клик",
-    "Узор движется с глазом",
-    "Живой покой",
-    "Редкая агрессия в покое",
+const CHECKS: [TextId; 12] = [
+    TextId::FollowCursor,
+    TextId::SleepWhenIdle,
+    TextId::Blinking,
+    TextId::Deformation,
+    TextId::MicroMovements,
+    TextId::Glitch,
+    TextId::PauseBehindGames,
+    TextId::Autostart,
+    TextId::ReactLeftClick,
+    TextId::PatternFollowsEye,
+    TextId::IdleAnimation,
+    TextId::IdleAggression,
 ];
 fn rail(w: i32) -> i32 {
     if w < 720 {
@@ -308,7 +308,7 @@ impl Ui {
             let hwnd = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 MAIN,
-                PCWSTR(wide(tr("VOID // EYE  ·  Панель управления")).as_ptr()),
+                PCWSTR(wide(tr(TextId::WindowTitle)).as_ptr()),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -335,7 +335,7 @@ impl Ui {
             let pinned = match CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 BODY,
-                PCWSTR(wide(tr("Закреплённая панель")).as_ptr()),
+                PCWSTR(wide(tr(TextId::PinnedPanel)).as_ptr()),
                 WS_CHILD | WS_CLIPCHILDREN,
                 0,
                 0,
@@ -356,7 +356,7 @@ impl Ui {
             let body = match CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 BODY,
-                PCWSTR(wide(tr("Параметры")).as_ptr()),
+                PCWSTR(wide(tr(TextId::Settings)).as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL,
                 0,
                 0,
@@ -415,7 +415,7 @@ impl Ui {
             u.cancel = create(
                 hwnd,
                 w!("BUTTON"),
-                tr("[ ОТМЕНА ]"),
+                tr(TextId::ButtonCancel),
                 WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 WINDOW_EX_STYLE(0),
                 CANCEL,
@@ -423,7 +423,7 @@ impl Ui {
             u.apply = create(
                 hwnd,
                 w!("BUTTON"),
-                tr("ПРИМЕНИТЬ"),
+                tr(TextId::ButtonApply),
                 WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 WINDOW_EX_STYLE(0),
                 APPLY,
@@ -431,7 +431,7 @@ impl Ui {
             u.rebuild()?;
             SETTINGS.with(|v| v.set(hwnd));
             if tray_enabled && !tray::set_icon(hwnd, u.classes.small, true) {
-                return Err(tr("Не удалось добавить значок в область уведомлений Windows.").into());
+                return Err(tr(TextId::ErrTrayIcon).into());
             }
             Ok(u)
         }
@@ -527,12 +527,12 @@ impl Ui {
             self.studio.reset_confirm = 0;
             self.status("");
             unsafe {
-                put(self.hwnd, tr("VOID // EYE  ·  Панель управления"));
-                put(self.pinned, tr("Закреплённая панель"));
-                put(self.body, tr("Параметры"));
+                put(self.hwnd, tr(TextId::WindowTitle));
+                put(self.pinned, tr(TextId::PinnedPanel));
+                put(self.body, tr(TextId::Settings));
                 for (i, h) in self.nav.iter().enumerate() { put(*h, tr(NAV[i].0)); }
-                put(self.apply, tr("ПРИМЕНИТЬ"));
-                put(self.cancel, tr("[ ОТМЕНА ]"));
+                put(self.apply, tr(TextId::ButtonApply));
+                put(self.cancel, tr(TextId::ButtonCancel));
                 if self.tray_enabled { tray::update_tip(self.hwnd); }
             }
         }
@@ -553,9 +553,9 @@ impl Ui {
                     put(
                         h,
                         if paused {
-                            tr("Продолжить")
+                            tr(TextId::Resume)
                         } else {
-                            tr("Приостановить")
+                            tr(TextId::Pause)
                         },
                     )
                 }
@@ -579,9 +579,9 @@ impl Ui {
                     || self.studio.tint != hex(c.material.tint);
                 self.state.dirty.set(pending);
                 self.status(if pending {
-                    tr("Образ восстановлен. Другие правки не применены.")
+                    tr(TextId::StatusRestoredUnapplied)
                 } else {
-                    tr("Исходный образ восстановлен.")
+                    tr(TextId::StatusOriginalRestored)
                 });
             } else {
                 self.studio.tint = hex(c.material.tint);
@@ -962,9 +962,9 @@ impl Ui {
                     self.button(
                         COLLAPSE,
                         if self.studio.packs_open {
-                            tr("[▾]  ЛОКАЛЬНЫЕ EYE PACKS И ПРОФИЛИ")
+                            tr(TextId::FoldPacksOpen)
                         } else {
-                            tr("[▸]  ЛОКАЛЬНЫЕ EYE PACKS И ПРОФИЛИ")
+                            tr(TextId::FoldPacksClosed)
                         },
                         0,
                         100,
@@ -972,7 +972,7 @@ impl Ui {
                     )?;
                     y += 38;
                     if self.studio.packs_open {
-                        let mut packs = vec![tr("Встроенный образ").to_string()];
+                        let mut packs = vec![tr(TextId::BuiltinLook).to_string()];
                         packs.extend(self.packs.iter().map(|p| {
                             if p.material_abi >= 2 {
                                 p.name.clone()
@@ -986,19 +986,19 @@ impl Ui {
                             .as_ref()
                             .and_then(|id| self.packs.iter().position(|p| &p.id == id))
                             .map_or(0, |i| i as i32 + 1);
-                        self.combo(PACK, tr("Активный пакет"), &packs, active, y)?;
+                        self.combo(PACK, tr(TextId::ActivePack), &packs, active, y)?;
                         y += 36;
-                        self.button(RELOAD_PACK, tr("[ ОБНОВИТЬ ]"), 0, 32, y)?;
-                        self.button(OPEN_PACK, tr("[ ПАПКА ]"), 34, 66, y)?;
-                        self.button(219, tr("[ > ПРОФИЛИ ]"), 68, 100, y)?;
+                        self.button(RELOAD_PACK, tr(TextId::ButtonReload), 0, 32, y)?;
+                        self.button(OPEN_PACK, tr(TextId::ButtonFolder), 34, 66, y)?;
+                        self.button(219, tr(TextId::ButtonProfiles), 68, 100, y)?;
                         y += 40;
                     }
                     self.form.extent = y + 8;
                 }
                 STUDIO => self.build_studio()?,
                 PROFILES => {
-                    self.group(tr("-- 01 // EYE PACKS  (ЛОКАЛЬНЫЕ ШЕЙДЕРЫ) ----"), 6)?;
-                    let mut packs = vec![tr("Без пользовательского пакета").to_string()];
+                    self.group(tr(TextId::SectionEyePacks), 6)?;
+                    let mut packs = vec![tr(TextId::NoCustomPack).to_string()];
                     packs.extend(self.packs.iter().map(|p| {
                         if p.material_abi >= 2 {
                             p.name.clone()
@@ -1012,27 +1012,27 @@ impl Ui {
                         .as_ref()
                         .and_then(|id| self.packs.iter().position(|p| &p.id == id))
                         .map_or(0, |i| i as i32 + 1);
-                    self.combo(PACK, tr("Пакет глаза"), &packs, active, 38)?;
-                    self.button(RELOAD_PACK, tr("[ ОБНОВИТЬ ПАКЕТЫ ]"), 0, 49, 76)?;
-                    self.button(OPEN_PACK, tr("[ ОТКРЫТЬ ПАПКУ ]"), 51, 100, 76)?;
-                    self.group(tr("-- 02 // МОИ ПРОФИЛИ ------------------------"), 122)?;
-                    self.edit(NAME, tr("Название"), &self.name_input.clone(), 154, false)?;
-                    self.button(SAVE, tr("[ СОХРАНИТЬ ПРОФИЛЬ ]"), 36, 98, 189)?;
+                    self.combo(PACK, tr(TextId::EyePack), &packs, active, 38)?;
+                    self.button(RELOAD_PACK, tr(TextId::ButtonReloadPacks), 0, 49, 76)?;
+                    self.button(OPEN_PACK, tr(TextId::ButtonOpenFolder), 51, 100, 76)?;
+                    self.group(tr(TextId::SectionProfiles), 122)?;
+                    self.edit(NAME, tr(TextId::ProfileName), &self.name_input.clone(), 154, false)?;
+                    self.button(SAVE, tr(TextId::ButtonSaveProfile), 36, 98, 189)?;
                     self.combo(
                         LOAD,
-                        tr("Загрузить"),
+                        tr(TextId::Load),
                         &self.presets.clone(),
                         self.selection,
                         230,
                     )?;
-                    self.button(212, tr("[ ОТКРЫТЬ ПРОФИЛЬ ]"), 36, 98, 265)?;
+                    self.button(212, tr(TextId::ButtonLoadProfile), 36, 98, 265)?;
                     let mut y = 312;
                     self.button(
                         COLLAPSE + 4,
                         if self.studio.reset_open {
-                            tr("[▾]  ОПАСНАЯ ЗОНА  ::  СБРОС ПРИЛОЖЕНИЯ")
+                            tr(TextId::FoldResetOpen)
                         } else {
-                            tr("[▸]  ОПАСНАЯ ЗОНА  ::  СБРОС ПРИЛОЖЕНИЯ")
+                            tr(TextId::FoldResetClosed)
                         },
                         0,
                         100,
@@ -1043,9 +1043,9 @@ impl Ui {
                         self.button(
                             RESET,
                             if self.reset_armed {
-                                tr("[ ! ] ПОДТВЕРДИТЬ ОБЩИЙ СБРОС")
+                                tr(TextId::ButtonConfirmReset)
                             } else {
-                                tr("[ СБРОСИТЬ ВСЕ НАСТРОЙКИ ПРИЛОЖЕНИЯ ]")
+                                tr(TextId::ButtonResetApp)
                             },
                             0,
                             100,
@@ -1056,7 +1056,7 @@ impl Ui {
                     self.form.extent = y + 10;
                 }
                 SYSTEM => {
-                    self.group(tr("-- 01 // ЯЗЫК --------------------------------"), 6)?;
+                    self.group(tr(TextId::SectionLanguage), 6)?;
                     self.combo(
                         LANGUAGE,
                         "Language / Язык",
@@ -1064,30 +1064,30 @@ impl Ui {
                         if self.draft.language == Language::Russian { 1 } else { 0 },
                         38,
                     )?;
-                    self.group(tr("-- 02 // ПРОИЗВОДИТЕЛЬНОСТЬ -----------------"), 82)?;
+                    self.group(tr(TextId::SectionPerformance), 82)?;
                     let mode = MODES
                         .iter()
                         .position(|m| *m == self.draft.performance_mode)
                         .unwrap_or(1);
                     self.combo(
                         MODE,
-                        tr("Режим GPU"),
+                        tr(TextId::GpuMode),
                         &[
-                            tr("Экономичный").into(),
-                            tr("Сбалансированный").into(),
-                            tr("Высокий").into(),
-                            tr("Адаптивный").into(),
+                            tr(TextId::QualityEco).into(),
+                            tr(TextId::QualityBalanced).into(),
+                            tr(TextId::QualityHigh).into(),
+                            tr(TextId::QualityAdaptive).into(),
                         ],
                         mode as i32,
                         114,
                     )?;
-                    self.edit(FPS, tr("Лимит FPS · 1–240"), &self.fps_input.clone(), 150, true)?;
+                    self.edit(FPS, tr(TextId::FpsLimit), &self.fps_input.clone(), 150, true)?;
                     self.range(11, 186)?;
-                    self.group(tr("-- 03 // МОНИТОРЫ ---------------------------"), 226)?;
+                    self.group(tr(TextId::SectionDisplays), 226)?;
                     let label = if self.draft.monitors.is_empty() {
-                        tr("[ ВСЕ ЭКРАНЫ ВЫБРАНЫ ]")
+                        tr(TextId::ButtonDisplaysSelected)
                     } else {
-                        tr("[ ВЫБРАТЬ ВСЕ ЭКРАНЫ ]")
+                        tr(TextId::ButtonSelectDisplays)
                     };
                     self.button(ALL, label, 0, 100, 258)?;
                     let count = self.monitors.len();
@@ -1114,7 +1114,7 @@ impl Ui {
                             m.height,
                             m.refresh_hz,
                             if m.primary {
-                                tr("  ·  [ОСНОВНОЙ]")
+                                tr(TextId::DisplayPrimary)
                             } else {
                                 ""
                             }
@@ -1135,14 +1135,14 @@ impl Ui {
                     self.form.extent = 380 + lh;
                 }
                 MONITOR => {
-                    self.group(tr("-- 01 // ТЕЛЕМЕТРИЯ ПРОЦЕССА ----------------"), 6)?;
+                    self.group(tr(TextId::SectionTelemetry), 6)?;
                     for (i, label) in [
-                        tr("Кадры на всех экранах"),
-                        tr("Время CPU на кадр"),
-                        tr("Загрузка CPU"),
-                        tr("Память процесса"),
-                        tr("Активные экраны"),
-                        tr("Экраны на паузе"),
+                        tr(TextId::MetricFrames),
+                        tr(TextId::MetricCpuFrame),
+                        tr(TextId::MetricCpuUsage),
+                        tr(TextId::MetricMemory),
+                        tr(TextId::MetricActiveDisplays),
+                        tr(TextId::MetricPausedDisplays),
                     ]
                     .iter()
                     .enumerate()
@@ -1154,9 +1154,9 @@ impl Ui {
                     self.button(
                         PAUSE,
                         if self.state.paused.get() {
-                            tr("[ ПРОДОЛЖИТЬ ]")
+                            tr(TextId::ButtonResume)
                         } else {
-                            tr("[ ПРИОСТАНОВИТЬ ]")
+                            tr(TextId::ButtonPause)
                         },
                         0,
                         56,
@@ -1275,24 +1275,24 @@ impl Ui {
         self.cancel_look_reset();
         if self.hex_input != hex(self.saved.color) {
             let Some(c) = read_hex(&self.hex_input) else {
-                self.status(tr("Цвет должен иметь вид #RRGGBB"));
+                self.status(tr(TextId::ErrHexColor));
                 return false;
             };
             self.draft.color = c;
         }
         if self.studio.tint != hex(self.saved.material.tint) {
             let Some(tint) = read_hex(&self.studio.tint) else {
-                self.status(tr("Оттенок узора: введи #RRGGBB на вкладке Структура"));
+                self.status(tr(TextId::ErrTextureTint));
                 return false;
             };
             self.draft.material.tint = tint;
         }
         let Ok(v) = self.fps_input.parse::<u32>() else {
-            self.status(tr("Лимит FPS: от 1 до 240"));
+            self.status(tr(TextId::ErrFpsLimit));
             return false;
         };
         if !(1..=240).contains(&v) {
-            self.status(tr("Лимит FPS: от 1 до 240"));
+            self.status(tr(TextId::ErrFpsLimit));
             return false;
         }
         self.draft.fps_limit = v;
@@ -1309,7 +1309,7 @@ impl Ui {
         self.fps_input = self.saved.fps_limit.to_string();
         self.studio.tint = hex(self.saved.material.tint);
         self.state.dirty.set(false);
-        self.status(tr("Правки отменены."));
+        self.status(tr(TextId::StatusCancelled));
         self.request_preview();
         if let Err(e) = self.rebuild() {
             self.status(&e);
@@ -1438,9 +1438,9 @@ impl Ui {
                     put(
                         b,
                         if self.draft.monitors.is_empty() {
-                            tr("Все экраны выбраны")
+                            tr(TextId::DisplaysSelected)
                         } else {
-                            tr("Выбрать все экраны")
+                            tr(TextId::SelectAllDisplays)
                         },
                     )
                 }
@@ -1456,34 +1456,34 @@ impl Ui {
                     if let Some(l) = self.get(MON) {
                         send(l, LB_SETSEL, 1, -1);
                     }
-                    put(h, tr("Все экраны выбраны"));
+                    put(h, tr(TextId::DisplaysSelected));
                     self.dirty();
                 }
                 SAVE => {
                     let name = self.name_input.trim().to_owned();
                     if name.is_empty() {
-                        self.status(tr("Введи название профиля"))
+                        self.status(tr(TextId::ErrProfileNameRequired))
                     } else if self.apply() {
                         self.commands.push(UiCommand::SavePreset(name));
-                        self.status(tr("Профиль передан на сохранение"));
+                        self.status(tr(TextId::StatusProfileQueued));
                     }
                 }
                 212 => {
                     if let Some(name) = self.presets.get(self.selection as usize) {
                         self.commands.push(UiCommand::LoadPreset(name.clone()))
                     } else {
-                        self.status(tr("Пока нет сохранённых профилей"))
+                        self.status(tr(TextId::EmptyProfiles))
                     }
                 }
                 RESET => {
                     if self.reset_armed {
                         self.reset_armed = false;
-                        put(h, tr("Сбросить настройки приложения"));
+                        put(h, tr(TextId::ResetApp));
                         self.commands.push(UiCommand::Reset)
                     } else {
                         self.reset_armed = true;
-                        put(h, tr("Подтвердить общий сброс"));
-                        self.status(tr("Ещё раз для сброса настроек приложения"));
+                        put(h, tr(TextId::ConfirmAppReset));
+                        self.status(tr(TextId::ConfirmResetSettings));
                     }
                 }
                 219 => self.go(PROFILES),

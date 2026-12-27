@@ -1,6 +1,6 @@
 VoidEye third-party notices
 The following texts come from the dependency packages in Cargo.lock and the
-local build toolchain. This file does not grant a license to VoidEye itself.
+local build toolchain. VoidEye is licensed separately under the MIT license (see LICENSE). The following notices apply to third-party components.
 
 ===== itoa-1.0.19 / LICENSE-APACHE =====
                               Apache License
@@ -4936,5 +4936,3 @@ CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
 SOFTWARE.
-
-

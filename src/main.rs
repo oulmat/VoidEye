@@ -11,7 +11,7 @@ mod performance;
 mod renderer;
 mod ui;
 
-use crate::contracts::i18n::{lfmt, tr};
+use crate::contracts::i18n::{lfmt, tr, TextId};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -52,7 +52,7 @@ impl Options {
         };
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
-            let arg = a.to_str().ok_or(tr("Недопустимый аргумент"))?;
+            let arg = a.to_str().ok_or(tr(TextId::ErrArgument))?;
             let mut next = || {
                 args.next()
                     .ok_or_else(|| lfmt!("{arg} requires a value", "После {arg} нужно значение"))
@@ -107,7 +107,7 @@ impl Options {
             };
             if let Some(m) = mode {
                 if o.mode != Mode::Desktop {
-                    return Err(tr("Выберите только один режим запуска").into());
+                    return Err(tr(TextId::ErrLaunchModes).into());
                 }
                 o.mode = m;
             }

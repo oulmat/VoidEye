@@ -1,0 +1,3 @@
+# Fragments and the standalone file must follow the same checkout line-ending policy.
+eye.hlsl text
+parts/*.hlsl text

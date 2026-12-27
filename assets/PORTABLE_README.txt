@@ -1,4 +1,4 @@
-VoidEye 0.1.0 — Windows x64 portable
+VoidEye 0.1.1 — Windows x64 portable
 
 ENGLISH
 1. Extract the entire folder to a writable local directory.
@@ -29,4 +29,3 @@ If upgrading, exit the previous instance first. Do not run both at once.
 
 Отдельный предпросмотр: VoidEye.exe --preview
 Перед обновлением завершите предыдущий экземпляр через трей.
-

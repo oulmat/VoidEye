@@ -75,8 +75,8 @@ impl Preview {
             }
         }
         let message = match self {
-            Preview::Waiting => tr("[ WAIT ]  Подготовка GPU-кадра…"),
-            _ => tr("[ ERR  ]  Предпросмотр недоступен"),
+            Preview::Waiting => tr(TextId::PreviewPreparing),
+            _ => tr(TextId::PreviewUnavailable),
         };
         text_at(
             dc,

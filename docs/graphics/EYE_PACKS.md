@@ -51,4 +51,4 @@ Use physical pixel coordinates. Normalize eye-local positions with scale = max(2
 Keep corneal highlights and iris projection independent from the lid, avoid hard color clipping, and check extreme gaze, blink, click stress, idle, sleep and small scales. Test in preview before attaching to the desktop.
 
 ## Source changes
-The classic built-in designs use shaders/eye.hlsl. Lacuna, Noctiluca and Rubric have individual HLSL in eye-pack-examples. Changes to built-in shaders require rebuilding; local packs can reload without rebuilding the EXE. Keep a version-controlled backup before modifying your design.
+For classic built-in designs, edit the appropriate source in shaders/parts/ and run python scripts/assemble-shaders.py to regenerate the standalone shaders/eye.hlsl. See [shader layout](shader-layout.md). Lacuna, Noctiluca and Rubric have individual HLSL in eye-pack-examples. Changes to built-in shaders require rebuilding; local packs can reload without rebuilding the EXE. Keep a version-controlled backup before modifying your design.

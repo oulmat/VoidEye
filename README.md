@@ -1,44 +1,47 @@
 # VoidEye
 
-Interactive, GPU-rendered eye wallpapers for Windows, written in Rust and HLSL.
+Interactive eye wallpapers for Windows. The eye follows your cursor from behind the desktop icons; click and each design reacts differently.
 
-VoidEye follows your cursor, blinks and reacts to clicks. Every look has its own visual style, motion and response effects. It runs natively with Win32 and Direct3D 11, behind your desktop icons.
+**[Download the Windows x64 portable ZIP →](https://github.com/oulmat/VoidEye/releases/latest)** · [See all nine looks](#the-nine-looks) · [Build from source](#build-from-source)
 
-## Features
-- Nine built-in animated designs: Original, Crimson, Terminal, Void, Corrupted, Abyss, Lacuna, Noctiluca and Rubric.
-- Individual click reactions, gaze tracking with inertia, idle animation and custom materials.
-- ASCII, Braille, dots, scanlines and other texture modes; per-look controls and reset.
-- English and Russian UI; language and look settings are stored locally.
-- Multiple monitors, configurable rendering quality/FPS, gaming pause and opt-in autostart.
-- Local custom eye packs; sample Vesper shader and manifest included.
+![The Void eye in motion: a silver accretion disk follows the cursor, briefly glows gold when clicked and settles back.](docs/showcase/void-in-motion.gif)
 
 ## Quick start
-On a supported 64-bit Windows PC, extract the portable release into a writable local folder and double-click VoidEye.exe. No installer or admin rights required. Select a look in the gallery, customize it in the editor, and use System for performance and System → Language / Язык for language switching. Closing settings leaves the wallpaper running; choose Exit from the tray to restore normal desktop visibility. Autostart is off by default.
 
-Your configuration is stored beside the EXE in VoidEye.json. The application does not replace the original wallpaper file. If it cannot safely attach beneath desktop icons, it reports an error instead of covering other windows. Use --preview for a separate preview.
+1. On the [latest release](https://github.com/oulmat/VoidEye/releases/latest), open **Assets** and download the Windows x64 ZIP, not the source archive.
+2. Extract the **whole ZIP** to a writable folder and run **VoidEye.exe**. No installer or admin rights required. The executable is unsigned; verify the release checksum when available.
+3. Pick a look in the gallery. Open its editor to change the material, or go to **System → Language / Язык** to switch between English (default) and Russian.
 
-If upgrading, exit the existing instance via the tray first. Do not run two instances simultaneously. Preserve your VoidEye.json and any custom eyes folders.
+Closing settings leaves the wallpaper running. To stop it, choose **Exit** from the tray icon. For a windowed preview instead, run `.\VoidEye.exe --preview`.
+
+## The nine looks
+
+![Gallery, left to right: Original, Crimson, Terminal; Void, Corrupted, Abyss; Lacuna / Carbon, Noctiluca / Night Lace, Rubric / Vermilion Seal.](docs/showcase/eyes.jpg)
+
+Terminal sheds glowing glyphs. Void bends light around its pupil. Rubric spins a vermilion seal. The gallery and animation above are captures of the application's GPU renderer.
+
+- **Make each look your own:** choose from ten material modes, including native shading, ASCII, Braille, dots and scanlines. Adjust each look independently or reset its settings.
+- **Tune the wallpaper:** choose your monitors, frame rate and rendering quality. Gaming pause is available; autostart is opt-in.
+- **Keep your settings:** `VoidEye.json` lives beside the executable. When updating, exit the old instance first and keep this file and your custom `eyes/` folder.
 
 ## Build from source
-Requires Windows x64, Rust with the x86_64-pc-windows-gnu host toolchain, and the portable LLVM-MinGW msvcrt x64 toolchain. The build is intentionally pinned to the tested linker setup.
 
-1. Install Rust via rustup and select the x86_64-pc-windows-gnu toolchain.
-2. Extract the LLVM-MinGW 20261215 msvcrt x86_64 package from the official mstorsjo/llvm-mingw release into .tools/llvm-mingw-20261215-msvcrt-x86_64 (the bin/ directory must be directly inside it).
-3. In PowerShell, from the source directory, run:
+The current release targets **Windows x64**, using Rust, Win32 and Direct3D 11. Linux and macOS builds are not available.
 
-    .\scripts\build.ps1
+1. With [rustup](https://rustup.rs/) installed, select a Windows **GNU host toolchain** for this checkout, not just a cross-compilation target:
+   ```powershell
+   rustup toolchain install 1.101.0-x86_64-pc-windows-gnu
+   rustup override set 1.101.0-x86_64-pc-windows-gnu
+   ```
+2. Download the **msvcrt x86_64** ZIP from [LLVM-MinGW 20261215](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215). Extract it so `bin/` is directly inside `.tools/llvm-mingw-20261215-msvcrt-x86_64/`.
+3. From the repository root in PowerShell:
+   ```powershell
+   .\scripts\build.ps1
+   ```
+   The first build fetches Cargo dependencies. Use `-Offline` once they are cached. The output is `dist/VoidEye.exe`; if it is running, the script stages `VoidEye-next.exe` instead.
 
-   The first build fetches Cargo dependencies. For subsequent offline builds, use .\scripts\build.ps1 -Offline. Output: dist/VoidEye.exe.
-4. To run a GPU self-test without attaching to the desktop:
+[Create a custom eye pack](docs/graphics/EYE_PACKS.md) · [Shader source layout](docs/graphics/shader-layout.md) · [Contribute a translation](docs/ui/localization.md) · [Windows CI and release packaging](docs/windows-ci.md)
 
-    Start-Process .\dist\VoidEye.exe -ArgumentList '--self-test','--report','self-test.json' -Wait
+## License
 
-The build script stages a side-by-side update if VoidEye.exe is running. It will not stop an existing wallpaper or replace modified local eye packs.
-
-## Contributing translations
-[Localization guide](docs/ui/localization.md).
-
-## Custom eyes
-See [Eye Packs](docs/graphics/EYE_PACKS.md). The source includes the built-in shader sources and the optional Vesper example, without personal configs, test outputs, media, or development caches.
-
-
+VoidEye is [MIT licensed](LICENSE). Dependencies retain their own [licenses and notices](THIRD_PARTY_NOTICES.txt).

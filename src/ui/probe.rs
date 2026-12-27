@@ -421,7 +421,8 @@ unsafe fn test_dib(u: &mut Ui) -> Result<(), String> {
     Ok(())
 }
 unsafe fn verify_localization(u: &mut Ui, c: &Config, m: &[MonitorInfo], output: Option<&std::path::Path>) -> Result<(), String> {
-    let profiles = ["Мой профиль".to_owned()];
+    // Deliberately use the Russian copy for an authored label as a user name.
+    let profiles = ["Радужка".to_owned()];
     let window = u.hwnd;
     demand(c.language == Language::English && get_text(u.nav[0]) == "[01] LOOKS", "English default navigation")?;
     u.go(SYSTEM);
@@ -460,6 +461,11 @@ unsafe fn verify_localization(u: &mut Ui, c: &Config, m: &[MonitorInfo], output:
     u.go(STUDIO);
     demand(get_text(u.get(RESET_LOOK).unwrap()) == "[ RESET LOOK ]", "English editor label")?;
     if let Some(dir) = output { capture_as(u, dir, "locale-en-editor.bmp")?; }
+    u.go(PROFILES);
+    let profile_combo = u.get(LOAD).ok_or("missing profile picker")?;
+    let literal_name = wide(&profiles[0]);
+    demand(send(profile_combo, CB_FINDSTRINGEXACT, usize::MAX, literal_name.as_ptr() as isize) == 0,
+           "English UI translated a user profile name")?;
     u.go(CATALOG);
     u.sync(c, m, false, &[]);
     u.take_commands();
@@ -998,7 +1004,7 @@ unsafe fn appearance_reset_probe(u: &mut Ui, c: &Config, m: &[MonitorInfo]) -> R
     u.sync(&edited, m, false, &["Мой профиль".into()]);
     u.go(CATALOG);
     demand(
-        get_text(u.get(RESET_LOOK).ok_or("missing catalog reset")?) == tr("[ СБРОСИТЬ ОБРАЗ ]"),
+        get_text(u.get(RESET_LOOK).ok_or("missing catalog reset")?) == tr(TextId::ButtonResetLook),
         "catalog reset label",
     )?;
     demand(
@@ -1011,7 +1017,7 @@ unsafe fn appearance_reset_probe(u: &mut Ui, c: &Config, m: &[MonitorInfo]) -> R
         "catalog selection lost",
     )?;
     demand(
-        get_text(u.get(RESET_LOOK).unwrap()) == tr("[ СБРОСИТЬ ОБРАЗ ]"),
+        get_text(u.get(RESET_LOOK).unwrap()) == tr(TextId::ButtonResetLook),
         "catalog selection left stale confirmation",
     )?;
     demand(click(u, RESET_LOOK).is_empty(), "catalog rearm failed")?;
@@ -1021,7 +1027,7 @@ unsafe fn appearance_reset_probe(u: &mut Ui, c: &Config, m: &[MonitorInfo]) -> R
     send(u.get(SECTION).unwrap(), BM_CLICK, 0, 0);
     u.take_commands();
     demand(
-        get_text(u.get(RESET_LOOK).ok_or("missing optics reset")?) == tr("[ СБРОСИТЬ ОБРАЗ ]"),
+        get_text(u.get(RESET_LOOK).ok_or("missing optics reset")?) == tr(TextId::ButtonResetLook),
         "optics reset label",
     )?;
     demand(
