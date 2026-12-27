@@ -24,6 +24,37 @@ static VERevealGate ready_to_reveal(void) {
     return g;
 }
 int main(void) {
+    // Prohibited->Accessory can leave the entire new application hidden.
+    // Exactly one initial nonactivating unhide; no visible/user-hide recovery.
+    VEStartupVisibility startup={0};
+    ve_startup_prepare(&startup,false);
+    assert(ve_startup_hidden(&startup,true,0,true)==VE_UNHIDE_REFUSE);
+    startup=(VEStartupVisibility){0};
+    ve_startup_prepare(&startup,true);
+    assert(ve_startup_hidden(&startup,false,0,true)==VE_UNHIDE_REFUSE);
+    assert(ve_startup_hidden(&startup,true,.1,true)==VE_UNHIDE_REFUSE);
+    startup=(VEStartupVisibility){0};
+    ve_startup_prepare(&startup,true);
+    // Before any window/GPU creation, request once. Do not lose the
+    // acknowledgement window merely because create() blocks on GPU setup.
+    assert(ve_startup_hidden(&startup,true,0,false)==VE_UNHIDE_REQUEST);
+    assert(ve_startup_hidden(&startup,true,4,false)==VE_UNHIDE_WAIT && startup.deadline==0);
+    assert(ve_startup_hidden(&startup,true,4.1,true)==VE_UNHIDE_WAIT);
+    assert(ve_startup_hidden(&startup,true,4.5,true)==VE_UNHIDE_WAIT);
+    assert(ve_startup_hidden(&startup,true,4.71,true)==VE_UNHIDE_REFUSE);
+    startup=(VEStartupVisibility){0};
+    ve_startup_prepare(&startup,true);
+    assert(ve_startup_hidden(&startup,true,0,true)==VE_UNHIDE_REQUEST);
+    ve_startup_observe_unhidden(&startup);
+    assert(ve_startup_hidden(&startup,true,.2,true)==VE_UNHIDE_REFUSE);
+    startup=(VEStartupVisibility){0};
+    ve_startup_prepare(&startup,true);
+    ve_startup_disarm(&startup); // any output enters opacity commit
+    assert(ve_startup_hidden(&startup,true,.2,true)==VE_UNHIDE_REFUSE);
+    startup=(VEStartupVisibility){0};
+    ve_startup_prepare(&startup,true);
+    ve_startup_prepare(&startup,false); // later recreate/hotplug/reload
+    assert(ve_startup_hidden(&startup,true,.2,true)==VE_UNHIDE_REFUSE);
     VERevealGate g=ready_to_reveal();
     assert(ve_gate_step(&g,obs(true,0),.70)==VE_GATE_REVEALING);
     assert(ve_gate_step(&g,obs(true,1),.80)==VE_GATE_VERIFIED);
@@ -104,6 +135,6 @@ int main(void) {
     g=ready_to_reveal();
     assert(ve_gate_step(&g,obs(true,1),.70)==VE_GATE_VERIFIED);
     assert(ve_gate_order_out(&g,obs(true,0),.80)==VE_ORDER_FAIL && g.order_retries==0);
-    puts("PASS: delayed commit, tiny/expanded proof, opaque/wrong-layer failure, bounded ordered-out recovery, stale proof reset, timeout and sticky visible failures.");
+    puts("PASS: one initial nonactivating app-unhide, bounded ACK, no post-commit/later-hide recovery, delayed commit, tiny/expanded proof, opaque/wrong-layer failure, bounded ordered-out recovery, stale proof reset, timeout and sticky visible failures.");
     return 0;
 }

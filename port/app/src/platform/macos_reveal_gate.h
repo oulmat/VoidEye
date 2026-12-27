@@ -8,6 +8,43 @@ enum {
     VE_GATE_HIDDEN=1, VE_GATE_REVEALING=2, VE_GATE_VERIFIED=3,
     VE_GATE_UNSAFE=-1, VE_GATE_BLOCKED=-2
 };
+// App-wide hidden state can be a launch artifact of Prohibited->Accessory.
+// Exactly one initial nonactivating unhide permission per child. A later
+// create, successful unhide followed by another hide, unsafe window or any
+// opacity commit must permanently disarm it.
+typedef struct {
+    bool initialized, permitted, requested, completed;
+    double deadline;
+} VEStartupVisibility;
+enum { VE_UNHIDE_REFUSE=-1, VE_UNHIDE_WAIT=0, VE_UNHIDE_REQUEST=1 };
+static inline void ve_startup_prepare(VEStartupVisibility *s,bool from_prohibited) {
+    if (s->initialized) {s->permitted=false;return;}
+    s->initialized=true;
+    s->permitted=from_prohibited;
+}
+static inline void ve_startup_disarm(VEStartupVisibility *s) {s->permitted=false;}
+static inline void ve_startup_observe_unhidden(VEStartupVisibility *s) {
+    if (s->requested) {s->completed=true;s->permitted=false;}
+}
+static inline int ve_startup_hidden(VEStartupVisibility *s,bool safe,double now,bool event_loop_tick) {
+    if (!safe || !s->permitted || s->completed) {
+        s->permitted=false;
+        return VE_UNHIDE_REFUSE;
+    }
+    if (!s->requested) {
+        s->requested=true;
+        // Creation may block in GPU initialization. Start the pending
+        // acknowledgement timeout on the actual event loop, not that delay.
+        s->deadline=event_loop_tick ? now+.6 : 0;
+        return VE_UNHIDE_REQUEST;
+    }
+    if (s->deadline==0) {
+        if (event_loop_tick) s->deadline=now+.6;
+        return VE_UNHIDE_WAIT;
+    }
+    if (now>=s->deadline) {s->permitted=false;return VE_UNHIDE_REFUSE;}
+    return VE_UNHIDE_WAIT;
+}
 typedef struct {
     int phase;
     double deadline;

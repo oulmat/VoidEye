@@ -124,7 +124,8 @@ int main(void) {
             void *view = (__bridge void *)w.contentView;
             const uint32_t display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
             int rc = ve_mac_attach(view, display);
-            if (rc != 0 || w.isVisible || w.isKeyWindow || w.alphaValue!=0) {
+            if (rc != 0 || w.isVisible || w.isKeyWindow || w.alphaValue!=0 ||
+                !w.contentView.hidden || w.frame.size.width!=1 || w.frame.size.height!=1) {
                 fprintf(stderr, "FAIL: attach must configure hidden (%d).\n", rc); return 1;
             }
             sampleFocus(&evidence, app, w, activated, becameKey, "before-reveal");

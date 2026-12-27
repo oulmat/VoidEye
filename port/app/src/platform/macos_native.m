@@ -17,6 +17,7 @@ typedef struct {
 
 static char veDisplayKey;
 static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
+static VEStartupVisibility veStartup;
 
 @interface VEWindowReveal : NSObject {
 @public
@@ -24,11 +25,53 @@ static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
     double nextProbe;
     BOOL retriedLevel;
     BOOL lastOrderedOut;
+    BOOL orderAttempted;
     char failure[512];
 }
 @end
 @implementation VEWindowReveal
 @end
+
+static BOOL noWallpaperFocus(void) {
+    NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
+    return !NSApp.isActive && !NSApp.keyWindow &&
+        (!front || front.processIdentifier!=getpid());
+}
+
+// The caller must first check all own windows (or prove there are none).
+// Apple's documented unhideWithoutActivation restores this process's windows
+// without activation. Never use unhide: (which activates) or a global hook.
+static BOOL requestInitialUnhide(BOOL safe,double now,BOOL eventLoopTick) {
+    if (!NSApp.isHidden) {
+        ve_startup_observe_unhidden(&veStartup);
+        return YES;
+    }
+    const int action=ve_startup_hidden(&veStartup,safe && noWallpaperFocus(),now,eventLoopTick);
+    if (action==VE_UNHIDE_REFUSE) return NO;
+    if (action==VE_UNHIDE_REQUEST) {
+        // Every existing window has already been checked as tiny and fully
+        // transparent, and none has begun opacity commit. Discard old proof.
+        for (NSWindow *w in NSApp.windows) {
+            VEWindowReveal *state=objc_getAssociatedObject(w,&veRevealKey);
+            if (state) {
+                if (!ve_gate_order_transition(&state->gate,now)) {
+                    ve_startup_disarm(&veStartup);
+                    return NO;
+                }
+                state->nextProbe=fmax(state->nextProbe,state->gate.not_before);
+            }
+        }
+        [NSApp unhideWithoutActivation];
+        fprintf(stderr,"macOS desktop: startup application was hidden; requested one nonactivating unhide (prepared windows=%lu).\n",
+            (unsigned long)NSApp.windows.count);
+    }
+    if (!noWallpaperFocus()) {
+        ve_startup_disarm(&veStartup);
+        return NO;
+    }
+    if (!NSApp.isHidden) ve_startup_observe_unhidden(&veStartup);
+    return YES;
+}
 
 static BOOL closeFrame(NSRect a, NSRect b);
 static NSRect stagingFrame(NSRect screen) {
@@ -108,6 +151,8 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
         return YES;
     }
     if (was==VE_GATE_HIDDEN && next==VE_GATE_REVEALING) {
+        // From this point NO application-wide unhide may ever be automatic.
+        ve_startup_disarm(&veStartup);
         // Two separate snapshots agreed on exact layer AND transparent alpha.
         // Keep checking layer after the opacity change, with no grace period.
         w.alphaValue=1;
@@ -150,12 +195,21 @@ int ve_mac_prepare_wallpaper_app(void) {
     if (![NSThread isMainThread]) return 2;
     @autoreleasepool {
         @try {
-            if (!NSApp || NSApp.isActive) return 11;
-            if (NSApp.activationPolicy==NSApplicationActivationPolicyProhibited) {
+            if (!NSApp || !noWallpaperFocus()) return 11;
+            const BOOL fromProhibited=NSApp.activationPolicy==NSApplicationActivationPolicyProhibited;
+            ve_startup_prepare(&veStartup,fromProhibited);
+            if (fromProhibited) {
                 if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]) return 3;
             }
             if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory) return 3;
-            return NSApp.isActive ? 11 : 0;
+            if (!noWallpaperFocus()) return 11;
+            // Prefer clearing the launch-hidden application before creating
+            // ANY NSWindow. If AppKit has internal windows or the hidden
+            // transition arrives later, defer to guarded tiny staging.
+            if (NSApp.isHidden && NSApp.windows.count==0) {
+                if (!requestInitialUnhide(YES,NSProcessInfo.processInfo.systemUptime,NO)) return 12;
+            }
+            return noWallpaperFocus() ? 0 : 11;
         } @catch (NSException *exception) {
             (void)exception;
             return 9;
@@ -190,6 +244,27 @@ static BOOL safeWindow(NSWindow *w, NSScreen *target, BOOL fullFrame) {
         && !(w.styleMask & NSWindowStyleMaskTitled) &&
         closeFrame(w.frame,fullFrame ? target.frame : stagingFrame(target.frame));
 }
+static BOOL allStartupWindowsSafe(double now) {
+    // Enumerate only windows owned by our NSApplication, never desktop-wide
+    // WindowServer metadata. An unknown window makes unhide unsafe.
+    if (!noWallpaperFocus() || NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory ||
+        ve_mac_session()!=0 || NSApp.windows.count==0) return NO;
+    for (NSWindow *w in NSApp.windows) {
+        NSNumber *display=objc_getAssociatedObject(w,&veDisplayKey);
+        NSNumber *level=objc_getAssociatedObject(w,&veLevelKey);
+        VEWindowReveal *state=objc_getAssociatedObject(w,&veRevealKey);
+        NSScreen *screen=display ? screenWithID(display.unsignedIntValue) : nil;
+        NSNumber *actual=w.screen.deviceDescription[@"NSScreenNumber"];
+        if (!display || !level || !safeWindow(w,screen,NO) ||
+            (actual && ![actual isEqualToNumber:display]) || w.level!=level.integerValue ||
+            w.isMiniaturized || w.isKeyWindow || w.alphaValue!=0 || !w.contentView || !w.contentView.hidden)
+            return NO;
+        if (state && (state->gate.phase!=VE_GATE_HIDDEN || state->gate.full_frame ||
+            state->gate.seen_hidden_mismatch ||
+            now>=state->gate.deadline)) return NO;
+    }
+    return YES;
+}
 
 int ve_mac_attach(void *handle, uint32_t display) {
     if (![NSThread isMainThread]) return 2;
@@ -216,8 +291,14 @@ int ve_mac_attach(void *handle, uint32_t display) {
             w.backgroundColor = NSColor.clearColor;
             w.collectionBehavior = veBehavior; // Not full-screen auxiliary: never cover full-screen apps.
             w.level = level;
-            [w setFrame:screen.frame display:NO];
-            if (!safeWindow(w, screen, YES) || w.isKeyWindow || w.isVisible || w.alphaValue!=0) {
+            // Prepare EVERY selected output before ordering or any application
+            // unhide. Even a multi-display unhide can restore only tiny,
+            // contentless, alpha-zero wallpaper windows.
+            if (!w.contentView) return 7;
+            w.contentView.hidden=YES;
+            [w setFrame:stagingFrame(screen.frame) display:NO];
+            if (!safeWindow(w, screen, NO) || w.isKeyWindow || NSApp.isActive ||
+                w.isVisible || w.alphaValue!=0 || !w.contentView.hidden) {
                 [w orderOut:nil];
                 return 7;
             }
@@ -241,13 +322,25 @@ int ve_mac_show(void *handle) {
             w = view.window;
             NSNumber *display = w ? objc_getAssociatedObject(w, &veDisplayKey) : nil;
             NSScreen *screen = display ? screenWithID(display.unsignedIntValue) : nil;
-            if (ve_mac_session() != 0 || !safeWindow(w, screen, YES) || w.isKeyWindow ||
-                NSApp.isActive || w.alphaValue!=0) return 7;
+            if (ve_mac_session() != 0 || !safeWindow(w, screen, NO) || w.isKeyWindow ||
+                NSApp.isActive || w.alphaValue!=0 || !w.contentView || !w.contentView.hidden) return 7;
             VEWindowReveal *state=[VEWindowReveal new];
             const double now=NSProcessInfo.processInfo.systemUptime;
             state->gate=ve_gate_begin(now);
             state->nextProbe=state->gate.not_before;
             objc_setAssociatedObject(w,&veRevealKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (NSApp.isHidden) {
+                if (!requestInitialUnhide(allStartupWindowsSafe(now),now,NO) || !allStartupWindowsSafe(now)) {
+                    rejectWindow(w,state,VE_GATE_UNSAFE,"initial application hidden: nonactivating startup unhide refused (used=%d completed=%d)",
+                        veStartup.requested,veStartup.completed);
+                    return 12;
+                }
+                // If asynchronous, leave the tiny window un-ordered until
+                // the application's hidden flag clears. health() continues.
+                if (NSApp.isHidden) return 0;
+            } else {
+                ve_startup_observe_unhidden(&veStartup);
+            }
             if (!w.contentView) {withdraw(w,state,VE_GATE_UNSAFE);return 8;}
             w.contentView.hidden=YES;
             [w setFrame:stagingFrame(screen.frame) display:NO];
@@ -259,6 +352,7 @@ int ve_mac_show(void *handle) {
             // Do NOT use makeKeyAndOrderFront, activateIgnoringOtherApps, native fullscreen
             // or normal/floating levels. Order only within the validated desktop level.
             [w orderFrontRegardless];
+            state->orderAttempted=YES;
             NSNumber *orderedDisplay=w.screen.deviceDescription[@"NSScreenNumber"];
             if (w.isKeyWindow || !safeWindow(w, screen, NO) ||
                 (orderedDisplay && ![orderedDisplay isEqualToNumber:display])) {
@@ -300,7 +394,8 @@ int ve_mac_healthy(void *handle) {
             if (w.isKeyWindow || NSApp.isActive)
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d wallpaper child acquired focus (key=%d active=%d)",phase,w.isKeyWindow,NSApp.isActive);
             const BOOL orderedOut=!w.isVisible;
-            if (orderedOut && phase!=VE_GATE_HIDDEN)
+            const BOOL appHidden=NSApp.isHidden;
+            if ((orderedOut || appHidden) && phase!=VE_GATE_HIDDEN)
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit ordered the revealed wallpaper window out",phase);
             if (!w.ignoresMouseEvents)
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit click-through disabled unexpectedly",phase);
@@ -312,11 +407,11 @@ int ve_mac_healthy(void *handle) {
                 return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d drawable view exists=%d hidden=%d expected hidden=%d",
                     phase,w.contentView!=nil,w.contentView.hidden,wantHidden);
             NSNumber *actualDisplay=screen.deviceDescription[@"NSScreenNumber"];
-            if (orderedOut) {
+            if (orderedOut || appHidden) {
                 // An actually ordered-out NSWindow can have no current screen.
                 // Use the explicitly pinned display, never another monitor.
                 // If AppKit reports a different current screen, still fail.
-                if (NSApp.isHidden || w.isMiniaturized)
+                if (w.isMiniaturized)
                     return rejectWindow(w,state,VE_GATE_UNSAFE,
                         "phase=%d ordered out while app hidden=%d minimized=%d; no automatic recovery",
                         phase,NSApp.isHidden,w.isMiniaturized);
@@ -339,7 +434,7 @@ int ve_mac_healthy(void *handle) {
                     state->gate.full_frame);
             const double now = NSProcessInfo.processInfo.systemUptime;
             NSNumber *next = objc_getAssociatedObject(w, &veNextRegistryCheckKey);
-            if (orderedOut || now >= next.doubleValue) {
+            if (orderedOut || appHidden || now >= next.doubleValue) {
                 if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory)
                     return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d activation policy changed (%ld)",phase,(long)NSApp.activationPolicy);
                 if (ve_mac_session()!=0)
@@ -351,6 +446,39 @@ int ve_mac_healthy(void *handle) {
                         "phase=%d desktop policy invalid (collection=0x%lx style=0x%lx layer=%ld)",
                         phase,(unsigned long)w.collectionBehavior,(unsigned long)w.styleMask,(long)w.level);
                 objc_setAssociatedObject(w, &veNextRegistryCheckKey, @(now + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (appHidden) {
+                // This is the application-wide startup state (not ordinary
+                // window ordering). Clear it once without activating, only
+                // when every own wallpaper window is still safe tiny staging.
+                // No GPU/input/opacity progress while it remains hidden.
+                if (!requestInitialUnhide(allStartupWindowsSafe(now),now,YES) ||
+                    !allStartupWindowsSafe(now)) {
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,
+                        "phase=%d app hidden=1; initial nonactivating unhide unavailable (allowed=%d used=%d completed=%d)",
+                        phase,veStartup.permitted,veStartup.requested,veStartup.completed);
+                }
+                return YES;
+            }
+            ve_startup_observe_unhidden(&veStartup);
+            if (!state->orderAttempted) {
+                // show() intentionally left a never-ordered tiny window while
+                // the one startup unhide was pending. It has no trustworthy
+                // server layer yet; do the FIRST order, not an ordered-out
+                // recovery or a query of its default WindowServer record.
+                if (phase!=VE_GATE_HIDDEN || state->gate.full_frame ||
+                    !safeWindow(w,screen,NO) || w.alphaValue!=0 || !w.contentView.hidden ||
+                    !noWallpaperFocus() || !ve_gate_order_transition(&state->gate,now))
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"deferred first order is no longer safe");
+                [w orderFrontRegardless];
+                state->orderAttempted=YES;
+                NSNumber *newDisplay=w.screen.deviceDescription[@"NSScreenNumber"];
+                if (!safeWindow(w,screen,NO) || w.alphaValue!=0 || !w.contentView.hidden ||
+                    !noWallpaperFocus() || (newDisplay && ![newDisplay isEqualToNumber:wanted]))
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"deferred first order violated transparent desktop policy");
+                state->nextProbe=state->gate.not_before;
+                fprintf(stderr,"macOS desktop: startup unhidden; first tiny order submitted without activation.\n");
+                return YES;
             }
             if (phase==VE_GATE_HIDDEN && orderedOut!=state->lastOrderedOut) {
                 if (!ve_gate_order_transition(&state->gate,now))
