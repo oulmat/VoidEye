@@ -1,0 +1,75 @@
+# macOS: build, package, verify
+
+The macOS host is experimental. A successful cross-compile or GPU-offscreen test alone does **not** certify Finder wallpaper behavior. This port uses AppKit and Metal rather than Explorer/DirectX. Nothing writes the system wallpaper, installs a login item, modifies Finder, or requests Accessibility, Screen Recording, or Input Monitoring access.
+
+## Build on a Mac with Rust, Xcode Command Line Tools, and Python 3
+
+From the repository root, choose the intended target. Prefer building and running on each native architecture. Building Intel on Apple Silicon produces an Intel binary, not an Intel hardware test. A VM without a Metal-capable adapter cannot validate rendering.
+
+```sh
+# Apple Silicon:
+target=aarch64-apple-darwin; arch=arm64
+# On an Intel Mac, use instead:
+# target=x86_64-apple-darwin; arch=x86_64
+
+xcrun --find clang
+xcrun --show-sdk-path
+rustup target list --installed    # if missing, install the chosen target first
+export CARGO_TARGET_DIR="$PWD/port/app/target"
+cargo test --locked --manifest-path port/core/Cargo.toml --target "$target"
+cargo test --locked --manifest-path port/app/Cargo.toml --target "$target"
+cargo build --locked --release --manifest-path port/app/Cargo.toml --target "$target"
+python3 -B port/tools/test_package_macos.py
+
+exe="$CARGO_TARGET_DIR/$target/release/voideye-port"
+out="$CARGO_TARGET_DIR/package-$arch"
+mkdir -p "$out"
+python3 -B port/tools/package_macos.py "$exe" "$out/VoidEye.app" --arch "$arch"
+plutil -lint "$out/VoidEye.app/Contents/Info.plist"
+lipo -archs "$out/VoidEye.app/Contents/MacOS/voideye-port"
+```
+
+The packager rejects a mismatched CPU, non-macOS or malformed Mach-O and refuses to overwrite an existing .app. It embeds the executable and project notices. The deployment target in Info.plist is derived from the Mach-O: it is **not** a tested minimum OS. Make a separate bundle per architecture. It does not sign or notarize. The toolchain may apply an ad-hoc Mach-O signature to an Apple Silicon binary; it does not identify a trusted publisher. Do not remove quarantine or disable Gatekeeper. Before public distribution, review additional port dependency licenses, sign the completed bundle with your own Developer ID, and submit/staple notarization using Apple's distribution process. Do not commit keys.
+
+## Native smoke, in a logged-in test desktop
+
+Use a fresh config so tests do not alter your live preferences. Adjacent runs can use the same test directory to verify persistence. The duration limit exits the preview or wallpaper child cleanly without terminating other processes.
+
+```sh
+bin="$out/VoidEye.app/Contents/MacOS/voideye-port"
+cfg=$(mktemp -d)
+"$bin" --help
+"$bin" --self-test --config-dir "$cfg"
+"$bin" --list-monitors --config-dir "$cfg"
+"$bin" --preview --duration-ms 12000 --config-dir "$cfg"
+"$bin" --wallpaper --duration-ms 45000 --config-dir "$cfg"
+```
+
+Run the interactive parts one at a time; it is normal for an unattended runner without a logged-in console to fail the wallpaper check. Report **BLOCKED** in that case, not PASS. A preview is an ordinary window with local events. It works independently of desktop attachment but still requires a graphical session and a compatible GPU.
+
+An independent native host smoke can also be run on a **logged-in test Mac**, even if no compatible Metal device is available. It briefly shows only its own click-through background window; it reads WindowServer metadata for that one window and never reads pixels. A lower, invalid window level is then injected into the test window and the guard must hide it. Exit 77 = no GUI session; do not convert it to a simulated pass.
+
+```sh
+scratch=$(mktemp -d)
+xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_host_smoke.m \
+  port/app/src/platform/macos_native.m -framework AppKit -framework CoreGraphics \
+  -framework Foundation -framework CoreFoundation -o "$scratch/host-smoke"
+"$scratch/host-smoke"
+```
+
+| Check on target Mac | Expected result |
+|---|---|
+| Finder icons, text selection and app switching | Startup does not change the active application. Desktop stays *under* icons and normal windows. Click, drag-select and scrolling go to Finder/apps. No wallpaper entry in Cmd-Tab, Dock or window cycling. |
+| Mission Control, multiple Spaces and full-screen app | Wallpaper stays on Desktop Spaces below content; it does not float above full-screen apps, the Dock, menus or Mission Control thumbnails. Test Stage Manager separately. |
+| Mixed Retina/non-Retina, external display left/above primary | Per-output eye tracks all four corners without mirroring/jump; clicks off the output and in VoidEye settings don't trigger an effect. Choose/unplug a monitor; original monitor shouldn't migrate to cover another display. Verify release after reconnect; restart wallpaper if output rebuild is unavailable. |
+| Settings/preview, launch by Finder and CLI | EN/RU controls remain usable in their normal window. An input read that is blocked by system privacy must not request elevation or generate spurious clicks. |
+| Lock/unlock, sleep/wake, close/relaunch, lost surface | No input interception, focus stealing or orphan overlay; native wallpaper reappears after exit. Record any restart needed. |
+| Metal output, both native CPUs | Confirm actual adapter, nine built-ins including ASCII/Braille, corner tracking, click, recovery, sleep and GPU failures; compare to the Windows reference before public release. |
+
+### Why these checks matter
+
+The host creates a hidden borderless window, maps a selected **CGDirectDisplayID** to an **NSScreen**, and uses the screen's complete frame (not the work area). It derives a level strictly between Apple's desktop and desktop-icon levels and verifies it, the frame and click-through state **before** ordering. `orderFrontRegardless` changes ordering without making a window key; never replace it with a normal window `set_visible(true)` or a native full-screen Space. The settings process retains normal activation; only the wallpaper child uses accessory policy/no activation/no menu. Display or ordering ambiguity means refuse attachment instead of showing an ordinary overlay.
+
+The input path uses AppKit's current mouse location and button mask, not a stream of keyboard/mouse events. Top-left normalization is per NSScreen, then scaled to the output's actual physical resolution; no single global Retina scaling factor is assumed. The foreground application checks are only for filtering our own UI/unknown state and loginwindow. Background clicks from other applications on the same display can affect the eye but are never intercepted. No global click monitors, screen capture, synthetic input, accessibility permission or prompts. If a target system filters global state, tracking/clicks can be limited; use the local preview rather than raising privileges. A sampled state can miss a click shorter than one rendered frame, especially at capped frame rates.
+
+Official references: [window levels](https://developer.apple.com/documentation/coregraphics/cgwindowlevelforkey(_:)), [Spaces and Mission Control flags](https://developer.apple.com/documentation/appkit/nswindow/collectionbehavior-swift.struct), [non-key ordering](https://developer.apple.com/documentation/appkit/nswindow/orderfrontregardless()), [mouse location](https://developer.apple.com/documentation/appkit/nsevent/mouselocation), [current mouse buttons](https://developer.apple.com/documentation/appkit/nsevent/pressedmousebuttons), [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).

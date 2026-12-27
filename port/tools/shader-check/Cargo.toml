@@ -1,0 +1,10 @@
+[package]
+name = "voideye-shader-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+naga = { version = "=24.0.0", features = ["spv-in", "msl-out", "spv-out"] }
+
+[workspace]

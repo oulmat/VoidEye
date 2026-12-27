@@ -1,0 +1,836 @@
+use crate::{
+    gpu::{self, EyeRenderer},
+    platform,
+    shader::ShaderKey,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime},
+};
+use voideye_core::{
+    animation::{self, Animation},
+    config::{self, Store},
+    contracts::{Config, MonitorInfo},
+    input::Pointer,
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::{ElementState, MouseButton, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    monitor::MonitorHandle,
+    window::{Window, WindowId},
+};
+
+pub(crate) fn shader_key(c: &Config) -> Result<ShaderKey, String> {
+    crate::shader::for_pack(c.eye_pack.as_deref())
+}
+
+fn monitor_info(m: &MonitorHandle) -> MonitorInfo {
+    let p = m.position();
+    let s = m.size();
+    let label = m
+        .name()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    // Persist an output identity, not its current resolution, rotation or desktop origin.
+    #[cfg(target_os = "linux")]
+    let id = {
+        use winit::platform::x11::MonitorHandleExtX11;
+        if label.trim().is_empty() {
+            format!("Output #{}", m.native_id())
+        } else {
+            label
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let id = {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        format!("Display #{} ({label})", m.native_id())
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let id = if label.trim().is_empty() {
+        "Display".to_owned()
+    } else {
+        label
+    };
+    MonitorInfo {
+        id,
+        left: p.x,
+        top: p.y,
+        width: s.width,
+        height: s.height,
+        refresh_hz: m.refresh_rate_millihertz().unwrap_or(60_000).div_ceil(1000),
+        dpi: (96.0 * m.scale_factor()).round().clamp(48.0, 1000.0) as u32,
+        primary: false,
+    }
+}
+fn preview_info(window: &Window) -> MonitorInfo {
+    let s = window.inner_size();
+    MonitorInfo {
+        id: "Preview".into(),
+        left: 0,
+        top: 0,
+        width: s.width.max(1),
+        height: s.height.max(1),
+        refresh_hz: 60,
+        dpi: (96.0 * window.scale_factor()).round() as u32,
+        primary: true,
+    }
+}
+
+// Used only for topology changes, never persisted in the configuration.
+type Topology = (String, i32, i32, u32, u32, u32, u32);
+fn topology(m: &MonitorInfo) -> Topology {
+    (
+        m.id.clone(),
+        m.left,
+        m.top,
+        m.width,
+        m.height,
+        m.refresh_hz,
+        m.dpi,
+    )
+}
+
+fn displays(
+    loop_: &ActiveEventLoop,
+    selected: &[String],
+    collapse_mirrors: bool,
+) -> Result<Vec<(MonitorHandle, MonitorInfo)>, String> {
+    let mut list: Vec<_> = loop_
+        .available_monitors()
+        .map(|m| {
+            let i = monitor_info(&m);
+            (m, i)
+        })
+        .filter(|(_, i)| selected.is_empty() || selected.contains(&i.id))
+        .collect();
+    list.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+    let mut ids = HashMap::new();
+    let mut rects = HashSet::new();
+    let mut out = Vec::new();
+    for (m, i) in list {
+        if i.width == 0 || i.height == 0 {
+            continue;
+        }
+        let geom = (i.left, i.top, i.width, i.height);
+        if let Some(old) = ids.insert(i.id.clone(), geom) {
+            if old != geom {
+                return Err(format!("Ambiguous display identity {:?} names different outputs; no desktop layer created.",i.id));
+            }
+            continue;
+        }
+        // Cloned outputs can share an origin even with different backing scales. Do not stack a second wallpaper.
+        if collapse_mirrors && !rects.insert((i.left, i.top)) {
+            continue;
+        }
+        out.push((m, i));
+    }
+    Ok(out)
+}
+
+#[derive(Default, Clone)]
+struct DeviceHealth(Arc<Mutex<Option<String>>>);
+impl DeviceHealth {
+    fn record(&self, why: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(why);
+    }
+    fn check(&self) -> Result<(), String> {
+        match self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
+    }
+    fn install(device: &wgpu::Device) -> Self {
+        let health = Self::default();
+        let a = health.clone();
+        let b = health.clone();
+        device.set_device_lost_callback(move |reason, msg| {
+            a.record(format!("GPU device lost ({reason:?}): {msg}"))
+        });
+        device.on_uncaptured_error(Box::new(move |err| {
+            b.record(format!("GPU operation failed: {err}"))
+        }));
+        health
+    }
+}
+fn surface_format(
+    formats: &[wgpu::TextureFormat],
+    views: bool,
+) -> Result<wgpu::TextureFormat, String> {
+    use wgpu::TextureFormat::*;
+    formats.iter().copied().find(|f|matches!(f,Rgba8Unorm|Bgra8Unorm))
+        .or_else(||if views{formats.iter().copied().find(|f|matches!(f,Rgba8UnormSrgb|Bgra8UnormSrgb))}else{None})
+        .ok_or_else(||format!("Surface offers no supported 8-bit UNORM target or compatible non-sRGB view: {formats:?}"))
+}
+fn check_extent(w: u32, h: u32, limit: u32) -> Result<(), String> {
+    if w == 0 || h == 0 || w > limit || h > limit {
+        return Err(format!(
+            "Surface {w}x{h} cannot be configured (GPU maximum {limit})"
+        ));
+    }
+    Ok(())
+}
+fn configure(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    sc: &wgpu::SurfaceConfiguration,
+    health: &DeviceHealth,
+) -> Result<(), String> {
+    health.check()?;
+    check_extent(
+        sc.width,
+        sc.height,
+        device.limits().max_texture_dimension_2d,
+    )?;
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, sc);
+    let invalid = pollster::block_on(device.pop_error_scope());
+    let oom = pollster::block_on(device.pop_error_scope());
+    if let Some(err) = invalid.or(oom) {
+        return Err(format!(
+            "Cannot configure wallpaper surface {}x{}: {err}",
+            sc.width, sc.height
+        ));
+    }
+    health.check()
+}
+
+struct Output {
+    // Surface drops before window. Arc also keeps the raw handles alive.
+    surface: wgpu::Surface<'static>,
+    health: DeviceHealth,
+    topology: Topology,
+    retries: u8,
+    retry_after: Option<Instant>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: EyeRenderer,
+    sc: wgpu::SurfaceConfiguration,
+    render_format: wgpu::TextureFormat,
+    window: Arc<Window>,
+    info: MonitorInfo,
+    animation: Animation,
+    pointer: Pointer,
+    local_cursor: Option<[i32; 2]>,
+    local_button: bool,
+    last: Instant,
+    occluded: bool,
+    zero: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Output {
+    fn drop(&mut self) {
+        platform::detach(&self.window);
+    }
+}
+impl Output {
+    fn new(
+        window: Arc<Window>,
+        instance: &wgpu::Instance,
+        mut info: MonitorInfo,
+        cfg: &Config,
+    ) -> Result<Self, String> {
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("Surface: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok_or("No compatible rendering adapter")?;
+        let limits = gpu::required_limits(&adapter)?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("VoidEye"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .map_err(|e| format!("GPU device: {e}"))?;
+        let health = DeviceHealth::install(&device);
+        let caps = surface.get_capabilities(&adapter);
+        let views = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let format = surface_format(&caps.formats, views)?;
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            *caps.alpha_modes.first().ok_or("No surface alpha modes")?
+        };
+        let s = window.inner_size();
+        let render_format = format.remove_srgb_suffix();
+        let sc = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: s.width.max(1),
+            height: s.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: if render_format == format {
+                vec![]
+            } else {
+                vec![render_format]
+            },
+        };
+        let zero = s.width == 0 || s.height == 0;
+        if !zero {
+            configure(&surface, &device, &sc, &health)?;
+        }
+        let topology = topology(&info);
+        info.width = sc.width;
+        info.height = sc.height;
+        let renderer = EyeRenderer::new(&device, render_format, shader_key(cfg)?)?;
+        let seed = animation::seed(&info.id);
+        let now = Instant::now();
+        Ok(Self {
+            surface,
+            health,
+            topology,
+            retries: 0,
+            retry_after: None,
+            device,
+            queue,
+            renderer,
+            sc,
+            render_format,
+            window,
+            info,
+            animation: Animation::new(seed),
+            pointer: Pointer::new(now),
+            local_cursor: None,
+            local_button: false,
+            last: now,
+            occluded: false,
+            zero,
+        })
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), String> {
+        self.health.check()?;
+        let was_zero = self.zero;
+        self.zero = size.width == 0 || size.height == 0;
+        if self.zero {
+            return Ok(());
+        }
+        if !was_zero && (self.sc.width, self.sc.height) == (size.width, size.height) {
+            return Ok(());
+        }
+        self.sc.width = size.width;
+        self.sc.height = size.height;
+        configure(&self.surface, &self.device, &self.sc, &self.health)?;
+        self.info.width = size.width;
+        self.info.height = size.height;
+        self.retries = 0;
+        self.retry_after = None;
+        self.last = Instant::now();
+        Ok(())
+    }
+
+    fn draw(&mut self, cfg: &Config, desktop: bool) -> Result<(), String> {
+        self.health.check()?;
+        if self.retry_after.is_some_and(|t| Instant::now() < t) {
+            return Ok(());
+        }
+        if self.zero || self.occluded {
+            self.last = Instant::now();
+            return Ok(());
+        }
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last)
+            .as_secs_f32()
+            .min(0.10);
+        self.last = now;
+        let sample = if desktop {
+            let input = platform::poll(&self.window, &self.info);
+            if !platform::healthy(&self.window) {
+                return Err("Wallpaper attachment is no longer safe; stopping.".into());
+            }
+            self.pointer.sample(
+                now,
+                input.pointer,
+                input.left_down,
+                input.suppress_click,
+                cfg,
+            )
+        } else {
+            self.pointer
+                .sample(now, self.local_cursor, self.local_button, false, cfg)
+        };
+        let frame = self
+            .animation
+            .frame(&self.info, cfg, sample, dt, cfg.quality);
+        let look = animation::look_for(cfg, 2, Some(&self.animation));
+        let target = match self.surface.get_current_texture() {
+            Ok(t) => t,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                if self.retries >= 3 {
+                    return Err("Surface stayed lost/outdated after 3 reconfigurations; stopped instead of retrying indefinitely.".into());
+                }
+                self.retries += 1;
+                configure(&self.surface, &self.device, &self.sc, &self.health)?;
+                self.retry_after = Some(now + Duration::from_millis(100u64 << self.retries));
+                return Ok(());
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                self.retry_after = Some(now + Duration::from_millis(100));
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Surface acquisition: {e}")),
+        };
+        self.retries = 0;
+        self.retry_after = None;
+        // write_buffer stages uploads until the next submit; do NOT enqueue them for unavailable swapchain frames.
+        self.renderer.prepare(
+            &self.queue,
+            &frame,
+            &look,
+            self.animation.particles_uniform(),
+        );
+        let view = target.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.render_format),
+            ..Default::default()
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Eye frame"),
+            });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Eye"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.renderer.draw(&mut pass);
+        }
+        self.queue.submit(Some(enc.finish()));
+        target.present();
+        self.health.check()
+    }
+}
+
+struct App {
+    instance: wgpu::Instance,
+    outputs: HashMap<WindowId, Output>,
+    cfg: Config,
+    config_dir: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+    desktop: bool,
+    next: Instant,
+    reload_at: Instant,
+    topology_at: Instant,
+    duration: Option<Duration>,
+    until: Option<Instant>,
+    error: Option<String>,
+    control_closed: Arc<AtomicBool>,
+}
+impl App {
+    fn fail(&mut self, loop_: &ActiveEventLoop, message: String) {
+        for out in self.outputs.values() {
+            out.window.set_visible(false);
+        }
+        self.error = Some(message);
+        loop_.exit();
+    }
+    fn create(&mut self, loop_: &ActiveEventLoop) -> Result<(), String> {
+        if !self.outputs.is_empty() {
+            return Ok(());
+        }
+        if self.desktop {
+            platform::validate_session()?;
+            for (m, info) in displays(loop_, &self.cfg.monitors, true)? {
+                let attrs = Window::default_attributes()
+                    .with_title("VoidEye Wallpaper")
+                    .with_visible(false)
+                    .with_active(false)
+                    .with_decorations(false)
+                    .with_resizable(false)
+                    .with_position(m.position())
+                    .with_inner_size(m.size());
+                let window = Arc::new(
+                    loop_
+                        .create_window(platform::attributes(attrs))
+                        .map_err(|e| e.to_string())?,
+                );
+                let out = Output::new(window.clone(), &self.instance, info, &self.cfg)?;
+                #[cfg(target_os = "macos")]
+                {
+                    use winit::platform::macos::MonitorHandleExtMacOS;
+                    platform::attach_display(&window, m.native_id())?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                platform::attach(&window)?;
+                self.outputs.insert(window.id(), out);
+            }
+            // With a selected monitor temporarily unplugged, keep no desktop windows. The topology timer reattaches it when it returns.
+            // Native attachment owns visibility. AppKit orders without activation only after all surfaces succeed.
+            #[cfg(target_os = "macos")]
+            for out in self.outputs.values() {
+                platform::show(&out.window)?;
+            }
+        } else {
+            let window = Arc::new(
+                loop_
+                    .create_window(
+                        Window::default_attributes()
+                            .with_title("VoidEye — preview")
+                            .with_inner_size(PhysicalSize::new(960, 540)),
+                    )
+                    .map_err(|e| e.to_string())?,
+            );
+            let info = preview_info(&window);
+            let out = Output::new(window.clone(), &self.instance, info, &self.cfg)?;
+            self.outputs.insert(window.id(), out);
+        }
+        if self.until.is_none() {
+            self.until = self.duration.map(|d| Instant::now() + d);
+        }
+        Ok(())
+    }
+    fn reload(&mut self, loop_: &ActiveEventLoop) -> Result<(), String> {
+        let stamp = stamp(&self.config_dir);
+        if stamp == self.stamp {
+            return Ok(());
+        }
+        self.stamp = stamp;
+        let store = Store::open(self.config_dir.clone());
+        if let Some(warning) = store.warning.as_deref() {
+            eprintln!("{warning} Previous wallpaper settings kept.");
+            return Ok(());
+        }
+        let mut next = store.config();
+        config::validate(&mut next);
+        if next == self.cfg {
+            return Ok(());
+        }
+        let key = match shader_key(&next) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{e} Previous wallpaper kept.");
+                return Ok(());
+            }
+        };
+        let switched = next.design_key() != self.cfg.design_key();
+        if self.desktop && next.monitors != self.cfg.monitors {
+            for out in self.outputs.values() {
+                out.window.set_visible(false);
+            }
+            self.outputs.clear();
+            self.cfg = next;
+            return self.create(loop_);
+        }
+        for out in self.outputs.values_mut() {
+            out.renderer.ensure_shader(&out.device, key)?;
+            if switched {
+                out.animation.reset_transient_effects();
+                out.pointer.reset(Instant::now());
+            }
+        }
+        self.cfg = next;
+        Ok(())
+    }
+}
+fn stamp(dir: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(dir.join("VoidEye.json")).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, loop_: &ActiveEventLoop) {
+        if let Err(e) = self.create(loop_) {
+            self.fail(loop_, e);
+        }
+    }
+    fn window_event(&mut self, loop_: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
+        if matches!(ev, WindowEvent::CloseRequested) {
+            loop_.exit();
+            return;
+        }
+        let Some(out) = self.outputs.get_mut(&id) else {
+            return;
+        };
+        match ev {
+            WindowEvent::Resized(s) => {
+                if let Err(e) = out.resize(s) {
+                    self.fail(loop_, e);
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let s = out.window.inner_size();
+                if let Err(e) = out.resize(s) {
+                    self.fail(loop_, e);
+                    return;
+                }
+                out.info.dpi = (96.0 * out.window.scale_factor()).round() as u32;
+            }
+            WindowEvent::Occluded(b) => {
+                out.occluded = b;
+                out.last = Instant::now();
+            }
+            WindowEvent::CursorMoved { position, .. } if !self.desktop => {
+                out.local_cursor = Some([position.x.round() as i32, position.y.round() as i32]);
+            }
+            WindowEvent::CursorLeft { .. } if !self.desktop => {
+                out.local_cursor = None;
+                out.local_button = false;
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } if !self.desktop => {
+                out.local_button = state == ElementState::Pressed;
+            }
+            WindowEvent::Focused(false) if !self.desktop => {
+                out.local_button = false;
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = out.draw(&self.cfg, self.desktop) {
+                    self.fail(loop_, e);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn about_to_wait(&mut self, loop_: &ActiveEventLoop) {
+        let now = Instant::now();
+        if self.control_closed.load(Ordering::Acquire) || self.until.is_some_and(|t| now >= t) {
+            loop_.exit();
+            return;
+        }
+        if now >= self.reload_at {
+            if let Err(e) = self.reload(loop_) {
+                self.fail(loop_, e);
+                return;
+            }
+            self.reload_at = now + Duration::from_millis(250);
+            // Even minimized/occluded surfaces must stop promptly on an unrecoverable device failure.
+            for o in self.outputs.values() {
+                let _ = o.device.poll(wgpu::Maintain::Poll);
+                if let Err(e) = o.health.check() {
+                    self.fail(loop_, e);
+                    return;
+                }
+            }
+            if self.desktop {
+                let safe = self.outputs.values().all(|o| {
+                    if o.zero || o.occluded {
+                        let _ = platform::poll(&o.window, &o.info);
+                    }
+                    platform::healthy(&o.window)
+                });
+                if !safe {
+                    self.fail(loop_, "Desktop attachment is no longer safe.".into());
+                    return;
+                }
+            }
+        }
+        if self.desktop && now >= self.topology_at {
+            self.topology_at = now + Duration::from_secs(1);
+            let desired: HashSet<_> = match displays(loop_, &self.cfg.monitors, true) {
+                Ok(items) => items.iter().map(|(_, i)| topology(i)).collect(),
+                Err(e) => {
+                    self.fail(loop_, e);
+                    return;
+                }
+            };
+            let existing: HashSet<_> = self.outputs.values().map(|o| o.topology.clone()).collect();
+            if desired != existing {
+                for out in self.outputs.values() {
+                    out.window.set_visible(false);
+                }
+                self.outputs.clear();
+                if let Err(e) = self.create(loop_) {
+                    self.fail(loop_, e);
+                    return;
+                }
+            }
+        }
+        let min_refresh = self
+            .outputs
+            .values()
+            .map(|o| o.info.refresh_hz)
+            .min()
+            .unwrap_or(60)
+            .max(1);
+        let rate = self.cfg.fps_limit.clamp(1, 240).min(min_refresh);
+        if now >= self.next {
+            self.next = now + Duration::from_secs_f64(1.0 / rate as f64);
+            for out in self.outputs.values() {
+                if !out.zero && !out.occluded {
+                    out.window.request_redraw();
+                }
+            }
+        }
+        let mut wake = self.next.min(self.reload_at);
+        if self.outputs.values().all(|o| o.zero || o.occluded) {
+            wake = self.reload_at;
+        }
+        if let Some(t) = self.until {
+            wake = wake.min(t);
+        }
+        loop_.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Result<(), String> {
+    if desktop {
+        platform::validate_session()?;
+    }
+    let mut cfg = Store::open(config_dir.clone()).config();
+    config::validate(&mut cfg);
+    shader_key(&cfg)?;
+    let now = Instant::now();
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    if desktop {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false)
+            .with_default_menu(false);
+    }
+    let event_loop = builder.build().map_err(|e| e.to_string())?;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let control_closed = Arc::new(AtomicBool::new(false));
+    if std::env::var("VOIDEYE_CONTROL_PIPE").as_deref() == Ok("1") {
+        let flag = control_closed.clone();
+        std::thread::Builder::new()
+            .name("wallpaper-control".into())
+            .spawn(move || {
+                let mut input = std::io::stdin().lock();
+                let mut b = [0u8; 32];
+                loop {
+                    match std::io::Read::read(&mut input, &mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                flag.store(true, Ordering::Release);
+            })
+            .map_err(|e| format!("Control monitor: {e}"))?;
+    }
+    let mut app = App {
+        instance,
+        outputs: HashMap::new(),
+        cfg,
+        stamp: stamp(&config_dir),
+        config_dir,
+        desktop,
+        next: now,
+        reload_at: now + Duration::from_millis(250),
+        topology_at: now + Duration::from_secs(1),
+        duration,
+        until: None,
+        error: None,
+        control_closed,
+    };
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    if let Some(e) = app.error {
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn list_monitors() -> Result<(), String> {
+    struct List {
+        error: Option<String>,
+    }
+    impl ApplicationHandler for List {
+        fn resumed(&mut self, loop_: &ActiveEventLoop) {
+            match displays(loop_, &[], false) {
+                Ok(items) => {
+                    for (_, info) in items {
+                        println!("{}", info.id);
+                    }
+                }
+                Err(e) => self.error = Some(e),
+            }
+            loop_.exit();
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false)
+            .with_default_menu(false);
+    }
+    let loop_ = builder.build().map_err(|e| e.to_string())?;
+    let mut list = List { error: None };
+    loop_.run_app(&mut list).map_err(|e| e.to_string())?;
+    if let Some(err) = list.error {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gpu_surfaces {
+    use super::*;
+    #[test]
+    fn hdr_does_not_shadow_a_usable_sdr_format() {
+        use wgpu::TextureFormat::*;
+        assert_eq!(
+            surface_format(&[Rgba16Float, Bgra8UnormSrgb, Rgba8Unorm], false).unwrap(),
+            Rgba8Unorm
+        );
+        assert_eq!(
+            surface_format(&[Rgba16Float, Rgba8UnormSrgb], true).unwrap(),
+            Rgba8UnormSrgb
+        );
+        assert!(surface_format(&[Rgba16Float, Rgba8UnormSrgb], false).is_err());
+        assert!(surface_format(&[Rgba16Float], true).is_err());
+    }
+    #[test]
+    fn checked_surface_sizes_reject_invalid_targets_before_configure() {
+        assert!(check_extent(0, 512, 8192).is_err());
+        assert!(check_extent(1280, 0, 8192).is_err());
+        assert!(check_extent(5121, 1080, 5120).is_err());
+        assert!(check_extent(5120, 2880, 5120).is_ok());
+    }
+    #[test]
+    fn device_loss_retains_first_root_cause() {
+        let health = DeviceHealth::default();
+        let callback = health.clone();
+        assert!(health.check().is_ok());
+        callback.record("adapter removed".into());
+        health.record("surface invalid".into());
+        assert_eq!(health.check().unwrap_err(), "adapter removed");
+    }
+}

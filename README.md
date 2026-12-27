@@ -1,5 +1,7 @@
 # VoidEye
 
+> This branch is the experimental Linux/macOS port. See [port status, build instructions and limitations](port/README.md). The stable Windows version remains on main.
+
 Interactive eye wallpapers for Windows. The eye follows your cursor from behind the desktop icons; click and each design reacts differently.
 
 **[Download the Windows x64 portable ZIP →](https://github.com/oulmat/VoidEye/releases/latest)** · [See all nine looks](#the-nine-looks) · [Build from source](#build-from-source)

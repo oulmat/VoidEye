@@ -1,0 +1,113 @@
+{
+  "dxc_tag": "v1.10.2611",
+  "dxc_version": "1.10.2611.19",
+  "flags": [
+    "-spirv",
+    "-fspv-target-env=vulkan1.1",
+    "-HV",
+    "2018",
+    "-O3"
+  ],
+  "linux_archive_sha256": "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005",
+  "programs": {
+    "classic": {
+      "ps": {
+        "bytes": 479292,
+        "entry": "PSMain",
+        "set0_bytes": {
+          "0": 112,
+          "1": 80,
+          "2": 64544
+        },
+        "sha256": "f65680e6f4c47be0bc734207fd7f5ec4fc849b62e2db878b6fa2f37b3862afe7"
+      },
+      "source": "shaders/eye.hlsl",
+      "source_lf_sha256": "ec08ef3c2d5072981a68bc9aaf4f8176288ff789214df7ffd426d8ce29003222",
+      "vs": {
+        "bytes": 708,
+        "entry": "VSMain",
+        "set0_bytes": {},
+        "sha256": "bf2c38f4cc598ea79818cacd663f85cab759bc10fc403e0ecf6768a26a0b0033"
+      }
+    },
+    "lacuna": {
+      "ps": {
+        "bytes": 87704,
+        "entry": "PSMain",
+        "set0_bytes": {
+          "0": 112,
+          "1": 80
+        },
+        "sha256": "20cd579eafd8635e7286fd67f24e8f12c13c9e9223a4ed119fb176bcc8b649c1"
+      },
+      "source": "eye-pack-examples/lacuna/eye.hlsl",
+      "source_lf_sha256": "99067c15d01afe2dd7f01eeccd42aafb25e734a67e0fdece7430aa3423fbcac5",
+      "vs": {
+        "bytes": 708,
+        "entry": "VSMain",
+        "set0_bytes": {},
+        "sha256": "bf2c38f4cc598ea79818cacd663f85cab759bc10fc403e0ecf6768a26a0b0033"
+      }
+    },
+    "noctiluca": {
+      "ps": {
+        "bytes": 44984,
+        "entry": "PSMain",
+        "set0_bytes": {
+          "0": 112,
+          "1": 80
+        },
+        "sha256": "b65b3fc67c2d3d352eb4e4211c0faacd23483046c246b4dd8c3357d0466d2da2"
+      },
+      "source": "eye-pack-examples/noctiluca/eye.hlsl",
+      "source_lf_sha256": "bb477e31c674bd78ba74973794eb45a5c2ec4ab86355521581d2cfc79fcdbeb0",
+      "vs": {
+        "bytes": 708,
+        "entry": "VSMain",
+        "set0_bytes": {},
+        "sha256": "bf2c38f4cc598ea79818cacd663f85cab759bc10fc403e0ecf6768a26a0b0033"
+      }
+    },
+    "rubric": {
+      "ps": {
+        "bytes": 58504,
+        "entry": "PSMain",
+        "set0_bytes": {
+          "0": 112,
+          "1": 80
+        },
+        "sha256": "fc4c3a48e7d34a0367484f53ac940f200f873b5f2a0ef3d0c0e118d807cb71d0"
+      },
+      "source": "eye-pack-examples/rubric/eye.hlsl",
+      "source_lf_sha256": "973d10ee4aaaaf13b2ce329c7a04282f5a1484e8f04eb221d68d010a7ce2cd90",
+      "vs": {
+        "bytes": 708,
+        "entry": "VSMain",
+        "set0_bytes": {},
+        "sha256": "bf2c38f4cc598ea79818cacd663f85cab759bc10fc403e0ecf6768a26a0b0033"
+      }
+    },
+    "vesper": {
+      "ps": {
+        "bytes": 40292,
+        "entry": "PSMain",
+        "set0_bytes": {
+          "0": 112,
+          "1": 80
+        },
+        "sha256": "3d2b184fcd29622ec67c57556af891e5ea10e209b1968c512b3224e091b50873"
+      },
+      "source": "eye-pack-examples/vesper/eye.hlsl",
+      "source_lf_sha256": "a52dea975e7f298b9714c199263038d3315c47713dea394681a8b028b143cd79",
+      "vs": {
+        "bytes": 708,
+        "entry": "VSMain",
+        "set0_bytes": {},
+        "sha256": "bf2c38f4cc598ea79818cacd663f85cab759bc10fc403e0ecf6768a26a0b0033"
+      }
+    }
+  },
+  "schema": 1,
+  "shader_model": "6_0",
+  "windows_archive_sha256": "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
+}
