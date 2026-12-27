@@ -7,11 +7,13 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "macos_host_smoke_policy.h"
+#include "../app/src/platform/macos_server_evidence.h"
 
 extern int ve_mac_session(void);
 extern int ve_mac_attach(void *view, uint32_t display);
 extern int ve_mac_show(void *view);
 extern int ve_mac_healthy(void *view);
+extern int ve_mac_reveal_state(void *view);
 
 static pid_t frontPID(void) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -26,48 +28,30 @@ static pid_t frontPID(void) {
 // both exact identity and owner PID. Never fall back to another window or
 // desktop-wide enumeration. Missing/unmatched metadata is inconclusive.
 static VELevelEvidence ownLevel(NSWindow *w, pid_t pid, NSInteger *observed, const char **reason) {
-    *reason = "invalid AppKit window number";
-    NSInteger number = w.windowNumber;
-    if (number <= 0 || (uint64_t)number > UINT32_MAX) return VE_LEVEL_MISSING;
-    CGWindowID candidate = (CGWindowID)number;
-    const void *value = (const void *)(uintptr_t)candidate;
-    // Quartz expects raw CGWindowID values in this array, not CFNumbers.
-    CFArrayRef ids = CFArrayCreate(kCFAllocatorDefault, &value, 1, NULL);
-    if (!ids) { *reason = "could not allocate requested ID"; return VE_LEVEL_MISSING; }
-    NSArray *rows = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(ids));
-    CFRelease(ids);
-    *reason = "WindowServer returned no data for candidate ID";
-    for (id row in rows) {
-        if (![row isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary *record = row;
-        NSNumber *actual = record[(__bridge NSString *)kCGWindowNumber];
-        NSNumber *owner = record[(__bridge NSString *)kCGWindowOwnerPID];
-        if (![actual isKindOfClass:NSNumber.class] || ![owner isKindOfClass:NSNumber.class] ||
-            actual.unsignedIntValue != candidate || owner.longLongValue != pid) {
-            *reason = "candidate ID/owner did not prove identity of the test window";
-            continue;
-        }
-        NSNumber *reported = record[(__bridge NSString *)kCGWindowLayer];
-        if (![reported isKindOfClass:NSNumber.class]) {
-            *reason = "own WindowServer record did not include a numeric layer";
-            return VE_LEVEL_MISSING;
-        }
-        *observed = reported.integerValue;
-        const NSInteger desktop = CGWindowLevelForKey(kCGDesktopWindowLevelKey);
-        const NSInteger icons = CGWindowLevelForKey(kCGDesktopIconWindowLevelKey);
-        if (*observed != w.level || *observed <= desktop || *observed >= icons) {
-            *reason = "own WindowServer layer differs from required desktop level";
-            return VE_LEVEL_MISMATCH;
-        }
-        NSNumber *onscreen = record[(__bridge NSString *)kCGWindowIsOnscreen];
-        if (![onscreen isKindOfClass:NSNumber.class] || !onscreen.boolValue) {
-            *reason = "correct layer, but own WindowServer record is not confirmed onscreen";
-            return VE_LEVEL_MISSING;
-        }
-        *reason = "exact own WindowServer ID, PID and layer";
-        return VE_LEVEL_MATCH;
+    if (pid!=getpid()) {*reason="invalid test owner";return VE_LEVEL_MISSING;}
+    VEServerEvidence actual=ve_server_evidence(w,w.level);
+    *reason=actual.reason;
+    if (!actual.obs.have_layer) return VE_LEVEL_MISSING;
+    *observed=actual.layer;
+    if (!actual.obs.layer_matches ||
+        actual.layer<=CGWindowLevelForKey(kCGDesktopWindowLevelKey) ||
+        actual.layer>=CGWindowLevelForKey(kCGDesktopIconWindowLevelKey)) {
+        *reason="own WindowServer layer differs from required desktop level";
+        return VE_LEVEL_MISMATCH;
     }
-    return VE_LEVEL_MISSING;
+    if (!actual.obs.have_alpha || actual.obs.alpha!=1 || !actual.onscreen) {
+        *reason="correct layer without confirmed opaque, onscreen commit";
+        return VE_LEVEL_MISSING;
+    }
+    *reason="exact own WindowServer ID, PID, layer, alpha and onscreen";
+    return VE_LEVEL_MATCH;
+}
+
+static int gateResult(void *view, const char *phase) {
+    int state=ve_mac_reveal_state(view);
+    fprintf(stderr,"%s: native desktop handshake failed during %s (phase=%d).\n",
+        state==VE_GATE_BLOCKED ? "BLOCKED" : "FAIL",phase,state);
+    return state==VE_GATE_BLOCKED ? 77 : 1;
 }
 
 static void pump(void) {
@@ -140,7 +124,7 @@ int main(void) {
             void *view = (__bridge void *)w.contentView;
             const uint32_t display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
             int rc = ve_mac_attach(view, display);
-            if (rc != 0 || w.isVisible || w.isKeyWindow) {
+            if (rc != 0 || w.isVisible || w.isKeyWindow || w.alphaValue!=0) {
                 fprintf(stderr, "FAIL: attach must configure hidden (%d).\n", rc); return 1;
             }
             sampleFocus(&evidence, app, w, activated, becameKey, "before-reveal");
@@ -153,8 +137,24 @@ int main(void) {
             fprintf(stdout, "levels: desktop=%ld expected=%ld icons=%ld display=%u\n",
                 (long)desktop, (long)w.level, (long)icons, display);
             rc = ve_mac_show(view);
-            if (rc != 0 || !ve_mac_healthy(view) || w.isKeyWindow || !w.ignoresMouseEvents || !w.isVisible) {
-                fprintf(stderr, "FAIL: no safe non-key visible attachment (%d).\n", rc); return 1;
+            if (rc != 0) return gateResult(view,"transparent staging");
+            // Same asynchronous handshake as the Rust event loop. This is
+            // a standalone executable, so it may pump bounded AppKit slices.
+            const double gateDeadline=NSProcessInfo.processInfo.systemUptime+4.5;
+            while (ve_mac_reveal_state(view)!=VE_GATE_VERIFIED) {
+                sampleFocus(&evidence,app,w,activated,becameKey,"transparent-stage");
+                if (evidence.unsafe) {
+                    fprintf(stderr,"FAIL: test activated or keyed during staging.\n"); return 1;
+                }
+                if (!ve_mac_healthy(view)) return gateResult(view,"staging/commit");
+                if (NSProcessInfo.processInfo.systemUptime>=gateDeadline) {
+                    fprintf(stderr,"FAIL: bounded desktop verification did not terminate.\n"); return 1;
+                }
+                pump();
+            }
+            if (!w.isVisible || !w.ignoresMouseEvents || w.isKeyWindow || w.alphaValue!=1 ||
+                !ve_mac_healthy(view)) {
+                return gateResult(view,"verified reveal");
             }
             // Sample immediately AND pump through a bounded observation
             // period: accept delayed evidence, never a witnessed mismatch or
@@ -168,7 +168,7 @@ int main(void) {
                         fprintf(stderr, "FAIL: test became active, key or foreground.\n"); return 1;
                     }
                     if (!ve_mac_healthy(view) || !w.isVisible || !w.ignoresMouseEvents) {
-                        fprintf(stderr, "FAIL: native safety policy lost while visible.\n"); return 1;
+                        return gateResult(view,"visible");
                     }
                     NSInteger observed = 0;
                     VELevelEvidence level = ownLevel(w, own, &observed, &reason);

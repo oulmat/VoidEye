@@ -1,5 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/platform/macos_native.m");
+    println!("cargo:rerun-if-changed=src/platform/macos_reveal_gate.h");
+    println!("cargo:rerun-if-changed=src/platform/macos_server_evidence.h");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }

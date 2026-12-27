@@ -22,6 +22,7 @@ extern "C" {
     fn ve_mac_session() -> i32;
     fn ve_mac_attach(view: *mut c_void, output: u32) -> i32;
     fn ve_mac_show(view: *mut c_void) -> i32;
+    fn ve_mac_reveal_state(view: *mut c_void) -> i32;
     fn ve_mac_healthy(view: *mut c_void) -> i32;
     fn ve_mac_poll(view: *mut c_void, out: *mut NativeSample);
 }
@@ -37,6 +38,7 @@ fn checked(code: i32) -> Result<(), String> {
         6 => "there is no safe window level between the wallpaper and Finder icons",
         7 => "AppKit did not accept the requested window frame, level, or click-through policy",
         8 => "the window became key, or could not be ordered without activation",
+        10 => "independent WindowServer layer/opacity verification failed",
         _ => "AppKit rejected the desktop setup",
     };
     Err(format!(
@@ -94,6 +96,11 @@ pub fn show(window: &Window) -> Result<(), String> {
 /// refreshed at most once per second per output. An unsafe window is ordered out.
 pub fn healthy(window: &Window) -> bool {
     with_view(window, |view| unsafe { ve_mac_healthy(view) != 0 }).unwrap_or(false)
+}
+
+/// Pending transparent windows must not render frames or act on clicks.
+pub fn visible_verified(window: &Window) -> bool {
+    with_view(window, |view| unsafe { ve_mac_reveal_state(view) == 3 }).unwrap_or(false)
 }
 
 pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {

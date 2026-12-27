@@ -366,6 +366,11 @@ impl Output {
             if !platform::healthy(&self.window) {
                 return Err("Wallpaper attachment is no longer safe; stopping.".into());
             }
+            #[cfg(target_os = "macos")]
+            if !platform::visible_verified(&self.window) {
+                self.pointer.reset(now);
+                return Ok(());
+            }
             self.pointer.sample(
                 now,
                 input.pointer,

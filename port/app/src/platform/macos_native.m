@@ -5,6 +5,8 @@
 #import <objc/runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include "macos_server_evidence.h"
 
 typedef struct {
     double u, v; // normalized, top-left of this display (not the primary)
@@ -12,7 +14,66 @@ typedef struct {
 } VESample;
 
 static char veDisplayKey;
-static char veLevelKey, veNextRegistryCheckKey;
+static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
+
+@interface VEWindowReveal : NSObject {
+@public
+    VERevealGate gate;
+    double nextProbe;
+    BOOL retriedLevel;
+}
+@end
+@implementation VEWindowReveal
+@end
+
+static void withdraw(NSWindow *w, VEWindowReveal *state, int phase) {
+    if (state) state->gate.phase=phase;
+    w.alphaValue=0;
+    [w orderOut:nil];
+}
+
+// Called only on the real main event loop; never run a nested AppKit loop
+// inside winit. Verify independently with the window still fully transparent.
+static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
+    if (!state || state->gate.phase<0) return NO;
+    if (now<state->nextProbe) return YES;
+    int was=state->gate.phase;
+    state->nextProbe=now+(was==VE_GATE_VERIFIED ? .25 : .075);
+    VEServerEvidence e=ve_server_evidence(w,w.level);
+    int next=ve_gate_step(&state->gate,e.obs,now);
+    if (next<0) {
+        fprintf(stderr,"macOS desktop %s: phase=%d layer=%ld (known=%d expected=%ld) alpha=%g (known=%d): %s\n",
+            next==VE_GATE_BLOCKED ? "BLOCKED" : "FAIL",was,(long)e.layer,(int)e.obs.have_layer,
+            (long)w.level,e.obs.alpha,(int)e.obs.have_alpha,e.reason);
+        withdraw(w,state,next);
+        return NO;
+    }
+    if (was==VE_GATE_HIDDEN && !state->retriedLevel && e.obs.have_layer &&
+        !e.obs.layer_matches && e.obs.have_alpha && e.obs.alpha==0) {
+        // A hidden window may have acquired its server device at the default
+        // level. Reapply once, using only two LOW levels, never normal level.
+        // This is permitted only with independently confirmed zero alpha.
+        state->retriedLevel=YES;
+        const NSInteger target=w.level;
+        fprintf(stderr,"macOS transparent staging: observed layer=%ld expected=%ld alpha=0; reapply safe layer once.\n",
+            (long)e.layer,(long)target);
+        w.level=CGWindowLevelForKey(kCGDesktopWindowLevelKey);
+        w.level=target;
+        return YES;
+    }
+    if (was==VE_GATE_HIDDEN && next==VE_GATE_REVEALING) {
+        // Two separate snapshots agreed on exact layer AND transparent alpha.
+        // Keep checking layer after the opacity change, with no grace period.
+        w.alphaValue=1;
+        fprintf(stderr,"macOS desktop: independently verified transparent desktop layer; committing opacity.\n");
+        // Immediately verify the server has not changed the layer.
+        state->nextProbe=0;
+        return advanceReveal(w,state,now);
+    }
+    if (was==VE_GATE_REVEALING && next==VE_GATE_VERIFIED)
+        fprintf(stderr,"macOS desktop: independent layer and opaque commit verified.\n");
+    return YES;
+}
 static const NSWindowCollectionBehavior veBehavior =
     NSWindowCollectionBehaviorCanJoinAllSpaces |
     NSWindowCollectionBehaviorStationary |
@@ -75,10 +136,14 @@ int ve_mac_attach(void *handle, uint32_t display) {
             w.hasShadow = NO;
             w.hidesOnDeactivate = NO;
             w.excludedFromWindowsMenu = YES;
+            w.alphaValue = 0;
+            w.animationBehavior = NSWindowAnimationBehaviorNone;
+            w.opaque = NO;
+            w.backgroundColor = NSColor.clearColor;
             w.collectionBehavior = veBehavior; // Not full-screen auxiliary: never cover full-screen apps.
             w.level = level;
             [w setFrame:screen.frame display:NO];
-            if (!safeWindow(w, screen) || w.isKeyWindow || w.isVisible) {
+            if (!safeWindow(w, screen) || w.isKeyWindow || w.isVisible || w.alphaValue!=0) {
                 [w orderOut:nil];
                 return 7;
             }
@@ -102,15 +167,24 @@ int ve_mac_show(void *handle) {
             w = view.window;
             NSNumber *display = w ? objc_getAssociatedObject(w, &veDisplayKey) : nil;
             NSScreen *screen = display ? screenWithID(display.unsignedIntValue) : nil;
-            if (ve_mac_session() != 0 || !safeWindow(w, screen) || w.isKeyWindow) return 7;
+            if (ve_mac_session() != 0 || !safeWindow(w, screen) || w.isKeyWindow ||
+                NSApp.isActive || w.alphaValue!=0) return 7;
+            VEWindowReveal *state=[VEWindowReveal new];
+            const double now=NSProcessInfo.processInfo.systemUptime;
+            state->gate=ve_gate_begin(now);
+            objc_setAssociatedObject(w,&veRevealKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             // Do NOT use makeKeyAndOrderFront, activateIgnoringOtherApps, native fullscreen
             // or normal/floating levels. Order only within the validated desktop level.
             [w orderFrontRegardless];
             if (!w.isVisible || w.isKeyWindow || !safeWindow(w, screen) ||
                 ![w.screen.deviceDescription[@"NSScreenNumber"] isEqualToNumber:display]) {
-                [w orderOut:nil];
+                withdraw(w,state,VE_GATE_UNSAFE);
                 return 8;
             }
+            if (NSApp.isActive || w.alphaValue!=0) {
+                withdraw(w,state,VE_GATE_UNSAFE); return 8;
+            }
+            if (!advanceReveal(w,state,now)) return 10;
             return 0;
         } @catch (NSException *exception) {
             (void)exception;
@@ -129,9 +203,13 @@ int ve_mac_healthy(void *handle) {
             w = view.window;
             NSNumber *wanted = w ? objc_getAssociatedObject(w, &veDisplayKey) : nil;
             NSNumber *level = w ? objc_getAssociatedObject(w, &veLevelKey) : nil;
+            VEWindowReveal *state = w ? objc_getAssociatedObject(w, &veRevealKey) : nil;
             NSScreen *screen = w.screen;
-            BOOL valid = w && wanted && level && w.isVisible && !w.isKeyWindow &&
+            if (!state || state->gate.phase<0) return 0;
+            const double expectedAlpha=state->gate.phase==VE_GATE_HIDDEN ? 0 : 1;
+            BOOL valid = w && wanted && level && w.isVisible && !w.isKeyWindow && !NSApp.isActive &&
                 w.ignoresMouseEvents && w.level == level.integerValue &&
+                w.alphaValue==expectedAlpha &&
                 [screen.deviceDescription[@"NSScreenNumber"] isEqualToNumber:wanted] &&
                 closeFrame(w.frame, screen.frame);
             const double now = NSProcessInfo.processInfo.systemUptime;
@@ -141,12 +219,31 @@ int ve_mac_healthy(void *handle) {
                     ve_mac_session() == 0 && screenWithID(wanted.unsignedIntValue) && safeWindow(w, screen);
                 objc_setAssociatedObject(w, &veNextRegistryCheckKey, @(now + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
-            if (!valid) [w orderOut:nil];
-            return valid ? 1 : 0;
+            if (!valid) {
+                withdraw(w,state,VE_GATE_UNSAFE);
+                return 0;
+            }
+            return advanceReveal(w,state,now) ? 1 : 0;
         } @catch (NSException *exception) {
             (void)exception;
             [w orderOut:nil];
             return 0;
+        }
+    }
+}
+
+// 1/2 = transparent/pending commit; 3 = independent safe visible commit;
+// -1 observed failure; -2 absent independent evidence; 0 not staged.
+int ve_mac_reveal_state(void *handle) {
+    if (![NSThread isMainThread]) return VE_GATE_UNSAFE;
+    @autoreleasepool {
+        @try {
+            NSWindow *w=((__bridge NSView *)handle).window;
+            VEWindowReveal *state=w ? objc_getAssociatedObject(w,&veRevealKey) : nil;
+            return state ? state->gate.phase : 0;
+        } @catch (NSException *exception) {
+            (void)exception;
+            return VE_GATE_UNSAFE;
         }
     }
 }
@@ -159,6 +256,8 @@ void ve_mac_poll(void *handle, VESample *out) {
         @try {
             NSView *view = (__bridge NSView *)handle;
             NSWindow *w = view.window;
+            VEWindowReveal *state=w ? objc_getAssociatedObject(w,&veRevealKey) : nil;
+            if (!state || state->gate.phase!=VE_GATE_VERIFIED) return;
             NSNumber *wanted = w ? objc_getAssociatedObject(w, &veDisplayKey) : nil;
             if (!w || !wanted || !w.isVisible) return;
             NSScreen *screen = w.screen;
@@ -166,7 +265,7 @@ void ve_mac_poll(void *handle, VESample *out) {
                 || !w.ignoresMouseEvents || w.isKeyWindow) {
                 // A disconnected screen must not turn the old wallpaper into an
                 // overlay on another monitor. The app can rebuild on display changes.
-                [w orderOut:nil];
+                withdraw(w,state,VE_GATE_UNSAFE);
                 return;
             }
             NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;

@@ -75,6 +75,8 @@ jobs:
         run: |
           xcrun clang -std=c11 -Wall -Wextra -Werror port/tools/test_macos_host_smoke_policy.c -o "$RUNNER_TEMP/voideye-host-policy"
           "$RUNNER_TEMP/voideye-host-policy"
+          xcrun clang -std=c17 -Wall -Wextra -Werror port/tools/test_macos_reveal_gate.c -o "$RUNNER_TEMP/voideye-reveal-gate"
+          "$RUNNER_TEMP/voideye-reveal-gate"
           xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_host_smoke.m port/app/src/platform/macos_native.m -framework AppKit -framework CoreGraphics -framework Foundation -framework CoreFoundation -o "$RUNNER_TEMP/voideye-host-smoke"
           set +e
           "$RUNNER_TEMP/voideye-host-smoke"
