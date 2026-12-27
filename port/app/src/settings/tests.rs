@@ -1,19 +1,31 @@
 use super::*;
-use std::fs;
+use std::{
+    fs, io,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "voideye-console-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
+        // SystemTime may have microsecond resolution (e.g. on macOS), so
+        // parallel tests cannot use process ID + timestamp as a unique ID.
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let temp = std::env::temp_dir();
+        let process = std::process::id();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for _ in 0..1024 {
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let dir = temp.join(format!("voideye-console-test-{process}-{stamp}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("could not create isolated test directory: {e}"),
+            }
+        }
+        panic!("could not reserve a unique test directory");
     }
 }
 impl Drop for Scratch {
@@ -79,4 +91,28 @@ fn every_panel_builds_without_gpu_or_desktop_writes() {
         }
     }
     assert_eq!(fs::read_dir(&test.0).unwrap().count(), 0);
+}
+
+#[test]
+fn parallel_test_directories_remain_isolated() {
+    // All workers reserve a directory at once and retain ownership until join.
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                (0..8).map(|_| Scratch::new()).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let dirs: Vec<_> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    let unique: std::collections::HashSet<_> = dirs.iter().map(|d| &d.0).collect();
+    assert_eq!(unique.len(), 128);
+    assert!(dirs
+        .iter()
+        .all(|d| fs::read_dir(&d.0).unwrap().next().is_none()));
 }

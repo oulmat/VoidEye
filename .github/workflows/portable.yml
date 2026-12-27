@@ -53,22 +53,8 @@ jobs:
           rustup target add "$TARGET" --toolchain "$RUSTUP_TOOLCHAIN"
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
       - name: Verify authored shader inputs
+        id: shader_inputs
         run: python3 port/tools/shaders.py verify
-      - name: Build and unit-test core and app
-        id: native_build
-        run: |
-          cargo test --locked --release --manifest-path port/core/Cargo.toml --target "$TARGET"
-          cargo test --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
-          cargo build --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
-      - name: Linux software Vulkan and isolated X11 preview
-        if: runner.os == 'Linux'
-        run: |
-          app="$CARGO_TARGET_DIR/$TARGET/release/voideye-port"
-          export WGPU_BACKEND=vulkan VOIDEYE_GPU_SOFTWARE=1 LP_NUM_THREADS=2
-          export XDG_RUNTIME_DIR="$RUNNER_TEMP/voideye-runtime"
-          mkdir -m 700 -p "$XDG_RUNTIME_DIR"
-          "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-test"
-          timeout 90s xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' env XDG_SESSION_TYPE=x11 "$app" --preview --duration-ms 2500 --config-dir "$RUNNER_TEMP/voideye-test"
       - name: macOS SDK and independent native host smoke
         id: host_smoke
         if: runner.os == 'macOS'
@@ -91,6 +77,22 @@ jobs:
           else
             echo "result=passed" >> "$GITHUB_OUTPUT"
           fi
+      - name: Build and unit-test core and app
+        id: native_build
+        if: ${{ !cancelled() && steps.shader_inputs.outcome == 'success' }}
+        run: |
+          cargo test --locked --release --manifest-path port/core/Cargo.toml --target "$TARGET"
+          cargo test --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
+          cargo build --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
+      - name: Linux software Vulkan and isolated X11 preview
+        if: runner.os == 'Linux'
+        run: |
+          app="$CARGO_TARGET_DIR/$TARGET/release/voideye-port"
+          export WGPU_BACKEND=vulkan VOIDEYE_GPU_SOFTWARE=1 LP_NUM_THREADS=2
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/voideye-runtime"
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-test"
+          timeout 90s xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' env XDG_SESSION_TYPE=x11 "$app" --preview --duration-ms 2500 --config-dir "$RUNNER_TEMP/voideye-test"
       - name: Native Metal offscreen smoke (macOS)
         id: metal_smoke
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native_build.outcome == 'success' }}
