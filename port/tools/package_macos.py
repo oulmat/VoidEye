@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Bundle an existing thin macOS build. No signer, downloads, sudo or installs."""
+"""Package a thin macOS build with verified ad-hoc signing. Not notarized."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import plistlib
 import re
 import shutil
 import struct
+import stat
+import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,17 +87,128 @@ def bundle(binary, dst, arch):
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         dst.mkdir()  # exclusive even if another run races
         contents.rename(dst / "Contents")
-    print(f"{dst} ({arch}; binary deployment target {floor}; no Developer ID signature or notarization added)")
+    print(f"Prepared bundle layout: {arch}, binary deployment target {floor}", flush=True)
+
+def tool(*args, check=True, timeout=120):
+    """Run the system tool, show its output, and propagate real failures."""
+    completed = subprocess.run([str(x) for x in args], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+    if completed.stdout:
+        print(completed.stdout, end="" if completed.stdout.endswith("\n") else "\n", flush=True)
+    if check and completed.returncode:
+        raise ValueError(f"{args[0]} failed with status {completed.returncode}")
+    return completed
+
+def sha256(path):
+    with path.open("rb") as f:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def verify_signed_bundle(app, arch):
+    """A real bundle seal, not merely an embedded Mach-O code signature."""
+    info_path = app / "Contents/Info.plist"
+    info = plistlib.loads(info_path.read_bytes())
+    if (info.get("CFBundleExecutable") != "voideye-port" or
+            info.get("CFBundleIdentifier") != "io.github.oulmat.voideye" or
+            info.get("CFBundlePackageType") != "APPL"):
+        raise ValueError("unexpected signed bundle identity")
+    binary = app / "Contents/MacOS/voideye-port"
+    resources = app / "Contents/_CodeSignature/CodeResources"
+    for path in (info_path, binary, resources):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise ValueError("missing/invalid signed bundle file: " + str(path))
+    mode = stat.S_IMODE(binary.stat().st_mode)
+    if mode != 0o755 or not os.access(binary, os.X_OK):
+        raise ValueError(f"executable permissions not preserved: {oct(mode)}")
+    if minimum_os(binary, arch) != info.get("LSMinimumSystemVersion"):
+        raise ValueError("signed binary does not match bundle architecture/deployment target")
+    tool("/usr/bin/plutil", "-lint", info_path)
+    if tool("/usr/bin/lipo", "-archs", binary).stdout.split() != [arch]:
+        raise ValueError("unexpected signed executable architecture")
+    tool("/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=4", app)
+    desc = tool("/usr/bin/codesign", "--display", "--verbose=4", app)
+    if "Signature=adhoc" not in desc.stdout.splitlines():
+        raise ValueError("expected an ad-hoc signature of the complete bundle")
+    print(f"Bundle seal verified: {app.name}, {arch}, executable {oct(mode)}, SHA256 {sha256(binary)}", flush=True)
+    # Compare every file, including the seal, before and after the ZIP round trip.
+    # The bundle intentionally contains only ordinary files and directories.
+    payload = {}
+    for path in sorted(app.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("unexpected symlink in packaged app: " + str(path))
+        if path.is_file():
+            payload[path.relative_to(app).as_posix()] = (sha256(path), stat.S_IMODE(path.stat().st_mode))
+        elif not path.is_dir():
+            raise ValueError("unexpected non-file in packaged app: " + str(path))
+    return payload
+
+def gatekeeper_diagnostic(app):
+    # Integrity and Gatekeeper trust are distinct. The assessment is read-only;
+    # it does not clear quarantine, authorize an exception or claim notarization.
+    try:
+        result = tool("/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4",
+                      app, check=False, timeout=20)
+        if result.returncode:
+            print(f"Gatekeeper diagnostic: REJECTED/UNAVAILABLE (spctl status {result.returncode})", flush=True)
+        else:
+            print("Gatekeeper diagnostic: local assessment accepted; quarantined download still unverified", flush=True)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"Gatekeeper diagnostic: UNKNOWN ({err})", flush=True)
+    print("Signing identity: ad-hoc only; Developer ID: absent; Apple notarization: absent.", flush=True)
+
+def package_signed(binary, dst, arch, archive=None):
+    if sys.platform != "darwin":
+        raise ValueError("signed packaging requires native macOS codesign/ditto tools")
+    dst = dst.absolute()
+    if dst.suffix != ".app" or not dst.parent.is_dir() or os.path.lexists(dst):
+        raise ValueError("need a new .app in an existing output directory")
+    if archive is not None:
+        archive = archive.absolute()
+        if (archive.suffix != ".zip" or archive.parent.resolve() != dst.parent.resolve()
+                or os.path.lexists(archive)):
+            raise ValueError("need a new .zip beside the output .app (no overwriting)")
+    # Nothing is published until the signed bundle and (when requested) newly
+    # extracted archive both pass verification. No existing app is touched.
+    with tempfile.TemporaryDirectory(prefix=".voideye-signed-", dir=dst.parent) as tmp:
+        stage = Path(tmp)
+        app = stage / dst.name
+        bundle(binary, app, arch)
+        # This bundle contains a single executable plus non-code resources.
+        # Sign the complete app once, after all resources have been written.
+        tool("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app)
+        sealed = verify_signed_bundle(app, arch)
+        if archive is not None:
+            candidate = stage / "candidate.zip"
+            unpacked = stage / "roundtrip"
+            unpacked.mkdir()
+            tool("/usr/bin/ditto", "-c", "-k", "--keepParent", app, candidate)
+            tool("/usr/bin/ditto", "-x", "-k", candidate, unpacked)
+            extracted = unpacked / dst.name
+            if verify_signed_bundle(extracted, arch) != sealed:
+                raise ValueError("ZIP round trip changed signed bundle bytes or file permissions")
+            print("ZIP round trip: PASS (strict signature, all file hashes/modes, Mach-O and executable permission)", flush=True)
+            gatekeeper_diagnostic(extracted)
+        else:
+            gatekeeper_diagnostic(app)
+        dst.mkdir()  # exclusive even if another run races
+        (app / "Contents").rename(dst / "Contents")
+        if archive is not None:
+            # Exclusive, same-directory publication of the already verified ZIP.
+            os.link(candidate, archive)
+        print("Package integrity: PASS; ad-hoc test candidate only, not a Gatekeeper-trusted release.", flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--arch", choices=CPU, required=True)
+    parser.add_argument("--zip", type=Path, help="create and verify a new signed ZIP beside the .app")
     args = parser.parse_args()
     try:
-        bundle(args.binary, args.output, args.arch)
-    except (OSError, ValueError) as err:
+        package_signed(args.binary, args.output, args.arch, args.zip)
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
         parser.exit(1, "VoidEye packaging: " + str(err) + "\n")
 
 if __name__ == "__main__":

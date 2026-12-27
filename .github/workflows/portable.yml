@@ -128,10 +128,12 @@ jobs:
             python3 -B port/tools/test_package_macos.py
             arch=arm64
             [ "$PACKAGE" != macos-x64 ] || arch=x86_64
-            python3 -B port/tools/package_macos.py "$app" port-out/VoidEye.app --arch "$arch"
-            plutil -lint port-out/VoidEye.app/Contents/Info.plist
-            lipo -archs port-out/VoidEye.app/Contents/MacOS/voideye-port
-            ditto -c -k --keepParent port-out/VoidEye.app "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.zip"
+            # Shell uses bash -e -o pipefail; a sign/unzip/verification failure
+            # must fail the step and prevent upload of an unverified archive.
+            python3 -B port/tools/package_macos.py "$app" port-out/VoidEye.app --arch "$arch" \
+              --zip "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.zip" 2>&1 | tee port-out/PACKAGE_STATUS.txt
+            printf '\n--- Package verification (not notarization) ---\n' >> port-out/QA_STATUS.txt
+            cat port-out/PACKAGE_STATUS.txt >> port-out/QA_STATUS.txt
           else
             mkdir -p port-out/portable
             cp "$app" port-out/portable/

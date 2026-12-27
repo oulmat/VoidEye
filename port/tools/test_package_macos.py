@@ -2,11 +2,14 @@
 """Synthetic format/packaging tests, not a Metal/desktop smoke test."""
 from pathlib import Path
 import os
+import platform
 import plistlib
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
-from package_macos import CPU, bundle, minimum_os
+from package_macos import CPU, bundle, minimum_os, verify_signed_bundle
 
 def fixture(arch="arm64", platform=1, legacy=False):
     cmd = struct.pack("<IIII", 0x24, 16, 0x0C0100, 0x0D0000) if legacy else struct.pack("<6I",0x32,24,platform,0x0C0100,0x0D0000,0)
@@ -43,6 +46,68 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(info["LSMinimumSystemVersion"],"12.1.0")
         with self.assertRaises(ValueError):
             bundle(self.binary, self.dst, "arm64")
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires actual Apple codesign and ditto")
+    def test_native_signed_zip_cli_and_tamper(self):
+        arch = platform.machine()
+        self.assertIn(arch, CPU)
+        src = Path(self.tmp.name) / "main.c"
+        src.write_text("int main(void) { return 0; }\n", encoding="ascii")
+        subprocess.run(["/usr/bin/xcrun", "clang", "-arch", arch, str(src), "-o", str(self.binary)],
+                       check=True, timeout=60)
+        script = Path(__file__).with_name("package_macos.py")
+        zip_path = self.dst.with_suffix(".zip")
+        args = [sys.executable, "-B", str(script), str(self.binary), str(self.dst),
+                "--arch", arch, "--zip", str(zip_path)]
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("ZIP round trip: PASS", result.stdout)
+        self.assertIn("Signature=adhoc", result.stdout)
+        self.assertIn("Apple notarization: absent", result.stdout)
+        self.assertTrue(zip_path.is_file())
+        self.assertTrue((self.dst / "Contents/_CodeSignature/CodeResources").is_file())
+        # Refuse to overwrite the verified archive or app.
+        original_zip = zip_path.read_bytes()
+        again = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=30)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(zip_path.read_bytes(), original_zip)
+        # Real codesign must detect a modified signed resource after extraction.
+        extracted = Path(self.tmp.name) / "tamper-test"
+        extracted.mkdir()
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extracted)],
+                       check=True, timeout=60)
+        restored = extracted / self.dst.name
+        verify_signed_bundle(restored, arch)
+        (restored / "Contents/Resources/LICENSE").write_text("intentionally invalid sealed resource")
+        with self.assertRaisesRegex(ValueError, "codesign failed"):
+            verify_signed_bundle(restored, arch)
+        # Regression from the physical M-series Mac: the bundle's embedded
+        # signature required a resource seal that the prior ZIP was missing.
+        missing_dir = Path(self.tmp.name) / "missing-seal-test"
+        missing_dir.mkdir()
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", str(zip_path), str(missing_dir)],
+                       check=True, timeout=60)
+        missing_app = missing_dir / self.dst.name
+        (missing_app / "Contents/_CodeSignature/CodeResources").unlink()
+        with self.assertRaisesRegex(ValueError, "missing/invalid signed bundle file"):
+            verify_signed_bundle(missing_app, arch)
+        broken = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(missing_app)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertNotEqual(broken.returncode, 0)
+
+    @unittest.skipIf(sys.platform == "darwin", "native signing is tested separately")
+    def test_signed_cli_cannot_claim_signature_without_macos(self):
+        self.binary.write_bytes(fixture())
+        zip_path = self.dst.with_suffix(".zip")
+        result = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("package_macos.py")),
+                                 str(self.binary), str(self.dst), "--arch", "arm64", "--zip", str(zip_path)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires native macOS", result.stdout)
+        self.assertFalse(self.dst.exists())
+        self.assertFalse(zip_path.exists())
 
 if __name__ == "__main__":
     unittest.main()

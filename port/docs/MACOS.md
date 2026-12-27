@@ -24,12 +24,29 @@ python3 -B port/tools/test_package_macos.py
 exe="$CARGO_TARGET_DIR/$target/release/voideye-port"
 out="$CARGO_TARGET_DIR/package-$arch"
 mkdir -p "$out"
-python3 -B port/tools/package_macos.py "$exe" "$out/VoidEye.app" --arch "$arch"
-plutil -lint "$out/VoidEye.app/Contents/Info.plist"
-lipo -archs "$out/VoidEye.app/Contents/MacOS/voideye-port"
+python3 -B port/tools/package_macos.py "$exe" "$out/VoidEye.app" \
+  --arch "$arch" --zip "$out/VoidEye-$arch-test.zip"
 ```
 
-The packager rejects a mismatched CPU, non-macOS or malformed Mach-O and refuses to overwrite an existing .app. It embeds the executable and project notices. The deployment target in Info.plist is derived from the Mach-O: it is **not** a tested minimum OS. Make a separate bundle per architecture. It does not sign or notarize. The toolchain may apply an ad-hoc Mach-O signature to an Apple Silicon binary; it does not identify a trusted publisher. Do not remove quarantine or disable Gatekeeper. Before public distribution, review additional port dependency licenses, sign the completed bundle with your own Developer ID, and submit/staple notarization using Apple's distribution process. Do not commit keys.
+The packager rejects a mismatched CPU, non-macOS or malformed Mach-O and refuses to overwrite an existing .app or ZIP. It embeds the executable and project notices. The deployment target in Info.plist is derived from the Mach-O: it is **not** a tested minimum OS. Make a separate bundle per architecture.
+
+Packaging now signs the **whole completed bundle** with ad-hoc `codesign`, not just the executable. It requires a real nonempty `Contents/_CodeSignature/CodeResources`, checks architecture and executable permission, and runs strict recursive signature verification before archiving. The ZIP is extracted into a fresh temporary directory; signature, bundle identity, Mach-O, and every file hash/mode are checked again against the signed source. The final archive is only published after this round-trip check passes. The native regression fixture additionally demonstrates that modifying a sealed resource or deleting `CodeResources` fails verification.
+
+**Why:** an earlier GitHub ZIP had the expected SHA-256 but failed on a physical Apple Silicon Mac with `code has no resources but signature indicates they must be present`. This confirms a missing/mismatched app resource seal, separate from the desktop-window and Metal tests. A valid ZIP hash alone doesn't verify an Apple code signature. Both signing and archive verification must pass on macOS before distributing an updated test package.
+
+### Gatekeeper and distribution
+
+Ad-hoc signing makes the bundle's own seal internally consistent. It does **not** establish publisher identity, a Developer ID signature, Apple notarization, or acceptance of a quarantined internet download. Gatekeeper may still reject a structurally valid ad-hoc app. The packager records the read-only local `spctl` assessment separately; even a successful local assessment is not a successful downloaded-app test. Do not remove quarantine, disable Gatekeeper, or override security protections to make a test appear green.
+
+For diagnosis on the downloaded app, use these **read-only** commands with the actual extracted app path:
+
+```sh
+codesign --verify --deep --strict --verbose=4 "/path/to/VoidEye.app"
+codesign --display --verbose=4 "/path/to/VoidEye.app"
+spctl --assess --type execute --verbose=4 "/path/to/VoidEye.app"
+```
+
+The first tests signature integrity; the second displays signing identity; the third assesses the local execution policy. If the signature verifies but policy rejects the downloaded app, a trusted release still requires a genuine Developer ID Application certificate, hardened runtime, secure signing timestamp, and Apple's notarization process. Use a developer's own native source build for development testing. Before public distribution, review additional port dependency licenses, sign the completed app with the authorized Developer ID, submit it to Apple's notary service, staple the ticket to the app, and verify a freshly archived and downloaded copy. Never commit signing keys. Official Apple documentation: [macOS code signing](https://developer.apple.com/library/archive/technotes/tn2206/_index.html), [notarizing macOS software](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
 ## Native smoke, in a logged-in test desktop
 
@@ -85,7 +102,7 @@ Why the metadata probe uses a specific ID: Apple's [IncludingWindow option](http
 
 The host creates a hidden borderless window, maps a selected **CGDirectDisplayID** to an **NSScreen**, and uses the screen's complete frame (not the work area). It derives a level strictly between Apple's desktop and desktop-icon levels and verifies it, the frame and click-through state **before** ordering transparently. `orderFrontRegardless` changes ordering without making a window key; never replace it with a normal window `set_visible(true)` or a native full-screen Space. Actual WindowServer layer and alpha must be independently verified before rendering normal wallpaper content, and during operation. The settings process retains normal activation; only the wallpaper child uses accessory policy/no activation/no menu. Display or ordering ambiguity means refuse attachment instead of showing an ordinary overlay.
 
-An Intel macOS CI run returned stable external foreground and AppKit's requested level `-2147483622`, but WindowServer reported layer `0` for the confirmed own window. A subsequent ARM64 run observed layer `0` and alpha `1` on the immediate query after ordering, despite AppKit requesting the transparent desktop level. Both observations remain **FAIL**, not evidence of a safe layer. The bounded wait now occurs before any actual query, and only while a one-point, contentless test window is staged; if the same opaque/wrong-layer result persists after the wait, it fails and is withdrawn without expansion. No evidence yet establishes whether the original observations were deferred transactions or an environment unable to apply negative desktop levels. Re-run native CI and test Finder/Spaces on hardware before publishing.
+Earlier Intel and ARM64 macOS CI runs observed the wrong WindowServer layer before the deferred transparent staging fix; those historical results remain **FAIL**. After that fix, native GitHub Actions run [52174806547](https://github.com/oulmat/VoidEye/actions/runs/52174806547) reported AppKit and Metal smoke PASS on both architectures. This is native runner evidence, not physical hardware validation. A physical Apple Silicon Mac was then blocked before launch by the missing resource seal in its downloaded app; this is a separate package integrity issue. The new signing/ZIP regression gate and a real downloaded-app test must be checked before declaring distribution or physical desktop compatibility.
 
 The input path uses AppKit's current mouse location and button mask, not a stream of keyboard/mouse events. Top-left normalization is per NSScreen, then scaled to the output's actual physical resolution; no single global Retina scaling factor is assumed. The foreground application checks are only for filtering our own UI/unknown state and loginwindow. Background clicks from other applications on the same display can affect the eye but are never intercepted. No global click monitors, screen capture, synthetic input, accessibility permission or prompts. If a target system filters global state, tracking/clicks can be limited; use the local preview rather than raising privileges. A sampled state can miss a click shorter than one rendered frame, especially at capped frame rates.
 

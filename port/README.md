@@ -42,8 +42,10 @@ unverified overlay over other apps.
   is not supported in this candidate and must fail safely. Do not grant raw
   keyboard/mouse access as a workaround.
 - macOS Apple Silicon / Intel: native AppKit attachment and Metal shader path
-  implemented. Native build, rendering and Finder/Spaces tests must run on a
-  Mac before release. [Build and test on Mac](docs/MACOS.md).
+  passed native CI. Physical Finder/Spaces and downloaded-app testing remain
+  required. Test bundles use ad-hoc signing and ZIP round-trip verification,
+  not Developer ID or notarization; Gatekeeper may reject a downloaded app.
+  [Build and test on Mac](docs/MACOS.md).
 - Windows: use stable v0.1.1 for wallpaper. This branch's GPU/preview paths
   can also be validated on Windows offscreen. The original executable and
   DirectX shaders are not replaced.
