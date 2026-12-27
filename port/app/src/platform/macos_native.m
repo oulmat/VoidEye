@@ -26,8 +26,14 @@ static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
 @implementation VEWindowReveal
 @end
 
+static BOOL closeFrame(NSRect a, NSRect b);
+static NSRect stagingFrame(NSRect screen) {
+    return NSMakeRect(floor(NSMidX(screen)),floor(NSMidY(screen)),1,1);
+}
+
 static void withdraw(NSWindow *w, VEWindowReveal *state, int phase) {
     if (state) state->gate.phase=phase;
+    w.contentView.hidden=YES;
     w.alphaValue=0;
     [w orderOut:nil];
 }
@@ -36,8 +42,9 @@ static void withdraw(NSWindow *w, VEWindowReveal *state, int phase) {
 // inside winit. Verify independently with the window still fully transparent.
 static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
     if (!state || state->gate.phase<0) return NO;
-    if (now<state->nextProbe) return YES;
+    if (now<state->nextProbe || !ve_gate_probe_due(&state->gate,now)) return YES;
     int was=state->gate.phase;
+    BOOL wasFull=state->gate.full_frame;
     state->nextProbe=now+(was==VE_GATE_VERIFIED ? .25 : .075);
     VEServerEvidence e=ve_server_evidence(w,w.level);
     int next=ve_gate_step(&state->gate,e.obs,now);
@@ -59,6 +66,24 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
             (long)e.layer,(long)target);
         w.level=CGWindowLevelForKey(kCGDesktopWindowLevelKey);
         w.level=target;
+        state->nextProbe=now+.2;
+        return YES;
+    }
+    if (was==VE_GATE_HIDDEN && !wasFull && state->gate.full_frame) {
+        // The small staging device is proven transparent at the correct
+        // server level. Expand only with its native content still hidden.
+        // Re-run the proof after the real resize/WindowServer transaction.
+        NSScreen *screen=w.screen;
+        if (!screen || !w.contentView.hidden || w.alphaValue!=0) {
+            withdraw(w,state,VE_GATE_UNSAFE);return NO;
+        }
+        [w setFrame:screen.frame display:NO];
+        if (!closeFrame(w.frame,screen.frame) || !w.contentView.hidden ||
+            w.alphaValue!=0 || w.isKeyWindow || NSApp.isActive) {
+            withdraw(w,state,VE_GATE_UNSAFE);return NO;
+        }
+        state->nextProbe=state->gate.not_before;
+        fprintf(stderr,"macOS desktop: tiny transparent layer verified; expanding hidden content and checking again.\n");
         return YES;
     }
     if (was==VE_GATE_HIDDEN && next==VE_GATE_REVEALING) {
@@ -70,8 +95,14 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
         state->nextProbe=0;
         return advanceReveal(w,state,now);
     }
-    if (was==VE_GATE_REVEALING && next==VE_GATE_VERIFIED)
+    if (was==VE_GATE_REVEALING && next==VE_GATE_VERIFIED) {
+        // Only now expose the drawable view: until this point neither the
+        // default backing layer nor a GPU frame could cover desktop content.
+        w.contentView.hidden=NO;
         fprintf(stderr,"macOS desktop: independent layer and opaque commit verified.\n");
+        state->nextProbe=0;
+        return advanceReveal(w,state,now);
+    }
     return YES;
 }
 static const NSWindowCollectionBehavior veBehavior =
@@ -110,11 +141,12 @@ static BOOL closeFrame(NSRect a, NSRect b) {
     return fabs(a.origin.x - b.origin.x) <= .51 && fabs(a.origin.y - b.origin.y) <= .51
         && fabs(a.size.width - b.size.width) <= .51 && fabs(a.size.height - b.size.height) <= .51;
 }
-static BOOL safeWindow(NSWindow *w, NSScreen *target) {
+static BOOL safeWindow(NSWindow *w, NSScreen *target, BOOL fullFrame) {
     NSInteger level;
     return w && target && safeLevel(&level) && w.level == level && w.ignoresMouseEvents
         && (w.collectionBehavior & veBehavior) == veBehavior
-        && !(w.styleMask & NSWindowStyleMaskTitled) && closeFrame(w.frame, target.frame);
+        && !(w.styleMask & NSWindowStyleMaskTitled) &&
+        closeFrame(w.frame,fullFrame ? target.frame : stagingFrame(target.frame));
 }
 
 int ve_mac_attach(void *handle, uint32_t display) {
@@ -143,7 +175,7 @@ int ve_mac_attach(void *handle, uint32_t display) {
             w.collectionBehavior = veBehavior; // Not full-screen auxiliary: never cover full-screen apps.
             w.level = level;
             [w setFrame:screen.frame display:NO];
-            if (!safeWindow(w, screen) || w.isKeyWindow || w.isVisible || w.alphaValue!=0) {
+            if (!safeWindow(w, screen, YES) || w.isKeyWindow || w.isVisible || w.alphaValue!=0) {
                 [w orderOut:nil];
                 return 7;
             }
@@ -167,24 +199,34 @@ int ve_mac_show(void *handle) {
             w = view.window;
             NSNumber *display = w ? objc_getAssociatedObject(w, &veDisplayKey) : nil;
             NSScreen *screen = display ? screenWithID(display.unsignedIntValue) : nil;
-            if (ve_mac_session() != 0 || !safeWindow(w, screen) || w.isKeyWindow ||
+            if (ve_mac_session() != 0 || !safeWindow(w, screen, YES) || w.isKeyWindow ||
                 NSApp.isActive || w.alphaValue!=0) return 7;
             VEWindowReveal *state=[VEWindowReveal new];
             const double now=NSProcessInfo.processInfo.systemUptime;
             state->gate=ve_gate_begin(now);
+            state->nextProbe=state->gate.not_before;
             objc_setAssociatedObject(w,&veRevealKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (!w.contentView) {withdraw(w,state,VE_GATE_UNSAFE);return 8;}
+            w.contentView.hidden=YES;
+            [w setFrame:stagingFrame(screen.frame) display:NO];
+            // Even if the server would initially use its default layer and
+            // opacity, this staging window is 1 point square and contentless.
+            if (!safeWindow(w,screen,NO) || !w.contentView.hidden || w.alphaValue!=0) {
+                withdraw(w,state,VE_GATE_UNSAFE);return 8;
+            }
             // Do NOT use makeKeyAndOrderFront, activateIgnoringOtherApps, native fullscreen
             // or normal/floating levels. Order only within the validated desktop level.
             [w orderFrontRegardless];
-            if (!w.isVisible || w.isKeyWindow || !safeWindow(w, screen) ||
+            if (!w.isVisible || w.isKeyWindow || !safeWindow(w, screen, NO) ||
                 ![w.screen.deviceDescription[@"NSScreenNumber"] isEqualToNumber:display]) {
                 withdraw(w,state,VE_GATE_UNSAFE);
                 return 8;
             }
-            if (NSApp.isActive || w.alphaValue!=0) {
+            if (NSApp.isActive || w.alphaValue!=0 || !w.contentView.hidden) {
                 withdraw(w,state,VE_GATE_UNSAFE); return 8;
             }
-            if (!advanceReveal(w,state,now)) return 10;
+            // No synchronous WindowServer query here: the actual event loop
+            // must process ordering and frame/alpha changes first.
             return 0;
         } @catch (NSException *exception) {
             (void)exception;
@@ -210,13 +252,15 @@ int ve_mac_healthy(void *handle) {
             BOOL valid = w && wanted && level && w.isVisible && !w.isKeyWindow && !NSApp.isActive &&
                 w.ignoresMouseEvents && w.level == level.integerValue &&
                 w.alphaValue==expectedAlpha &&
+                w.contentView && w.contentView.hidden==(state->gate.phase!=VE_GATE_VERIFIED) &&
                 [screen.deviceDescription[@"NSScreenNumber"] isEqualToNumber:wanted] &&
-                closeFrame(w.frame, screen.frame);
+                closeFrame(w.frame,state->gate.full_frame ? screen.frame : stagingFrame(screen.frame));
             const double now = NSProcessInfo.processInfo.systemUptime;
             NSNumber *next = valid ? objc_getAssociatedObject(w, &veNextRegistryCheckKey) : nil;
             if (valid && now >= next.doubleValue) {
                 valid = NSApp.activationPolicy == NSApplicationActivationPolicyAccessory &&
-                    ve_mac_session() == 0 && screenWithID(wanted.unsignedIntValue) && safeWindow(w, screen);
+                    ve_mac_session() == 0 && screenWithID(wanted.unsignedIntValue) &&
+                    safeWindow(w, screen,state->gate.full_frame);
                 objc_setAssociatedObject(w, &veNextRegistryCheckKey, @(now + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             if (!valid) {

@@ -367,9 +367,19 @@ impl Output {
                 return Err("Wallpaper attachment is no longer safe; stopping.".into());
             }
             #[cfg(target_os = "macos")]
-            if !platform::visible_verified(&self.window) {
-                self.pointer.reset(now);
-                return Ok(());
+            {
+                if !platform::visible_verified(&self.window) {
+                    self.pointer.reset(now);
+                    return Ok(());
+                }
+                // The native transparent staging window may have started at
+                // 1x1; verify the surface size before the first rendered frame.
+                let size = self.window.inner_size();
+                if (self.sc.width, self.sc.height) != (size.width, size.height) {
+                    self.resize(size)?;
+                    self.pointer.reset(now);
+                    return Ok(());
+                }
             }
             self.pointer.sample(
                 now,
