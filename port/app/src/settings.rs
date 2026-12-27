@@ -445,6 +445,11 @@ impl Console {
 }
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| eprintln!("macOS settings runtime: first UI update"));
+        }
         let before = self.c.clone();
         let now = Instant::now();
         if let Some(q) = self.query.as_mut() {

@@ -134,6 +134,7 @@ jobs:
               --zip "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.zip" 2>&1 | tee port-out/PACKAGE_STATUS.txt
             printf '\n--- Package verification (not notarization) ---\n' >> port-out/QA_STATUS.txt
             cat port-out/PACKAGE_STATUS.txt >> port-out/QA_STATUS.txt
+            printf '\nPackaged runtime Start/Stop: requires separate runtime smoke below; no PASS inferred from packaging.\n' >> port-out/QA_STATUS.txt
           else
             mkdir -p port-out/portable
             cp "$app" port-out/portable/
@@ -141,11 +142,29 @@ jobs:
             tar -C port-out/portable -czf "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.tar.gz" .
           fi
           (cd port-out && shasum -a 256 VoidEye-0.2.0-alpha.1-* > SHA256SUMS.txt)
+      - name: Packaged native settings and wallpaper Start/Stop (macOS)
+        id: runtime_smoke
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.package_native.outcome == 'success' && steps.host_smoke.outputs.result == 'passed' && steps.metal_smoke.outputs.result == 'passed' }}
+        run: |
+          set +e
+          python3 -B port/tools/macos_wallpaper_start_smoke.py "port-out/VoidEye.app/Contents/MacOS/voideye-port" > "$RUNNER_TEMP/start-result.txt" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/start-result.txt"
+          if [ "$status" != 0 ]; then
+            echo "result=failed" >> "$GITHUB_OUTPUT"
+            printf '\nPackaged runtime Start/Stop: FAIL; do not use wallpaper mode until diagnosed.\n' >> port-out/QA_STATUS.txt
+          else
+            echo "result=passed" >> "$GITHUB_OUTPUT"
+            printf '\nPackaged runtime Start/Stop: PASS (native attachment/lease, runner only).\n' >> port-out/QA_STATUS.txt
+          fi
+          cat "$RUNNER_TEMP/start-result.txt" >> port-out/QA_STATUS.txt
+          exit "$status"
       - name: Save build/test artifacts
         if: ${{ !cancelled() && steps.package_native.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: experimental-${{ matrix.package }}${{ runner.os == 'macOS' && (steps.host_smoke.outputs.result != 'passed' || steps.metal_smoke.outputs.result != 'passed') && '-unverified' || '' }}
+          name: experimental-${{ matrix.package }}${{ runner.os == 'macOS' && (steps.host_smoke.outputs.result != 'passed' || steps.metal_smoke.outputs.result != 'passed' || steps.runtime_smoke.outputs.result != 'passed') && '-unverified' || '' }}
           path: |
             port-out/*-test.zip
             port-out/*-test.tar.gz

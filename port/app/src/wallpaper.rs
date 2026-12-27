@@ -229,6 +229,21 @@ struct Output {
     last: Instant,
     occluded: bool,
     zero: bool,
+    #[cfg(target_os = "macos")]
+    first_frame_reported: bool,
+}
+fn check_attachment(window: &Window) -> Result<(), String> {
+    if platform::healthy(window) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Err(platform::attachment_error(window))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Wallpaper attachment is no longer safe; stopping.".into())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -322,6 +337,8 @@ impl Output {
             last: now,
             occluded: false,
             zero,
+            #[cfg(target_os = "macos")]
+            first_frame_reported: false,
         })
     }
 
@@ -363,9 +380,7 @@ impl Output {
         self.last = now;
         let sample = if desktop {
             let input = platform::poll(&self.window, &self.info);
-            if !platform::healthy(&self.window) {
-                return Err("Wallpaper attachment is no longer safe; stopping.".into());
-            }
+            check_attachment(&self.window)?;
             #[cfg(target_os = "macos")]
             {
                 if !platform::visible_verified(&self.window) {
@@ -450,7 +465,13 @@ impl Output {
         }
         self.queue.submit(Some(enc.finish()));
         target.present();
-        self.health.check()
+        self.health.check()?;
+        #[cfg(target_os = "macos")]
+        if desktop && !self.first_frame_reported {
+            self.first_frame_reported = true;
+            eprintln!("macOS wallpaper runtime: first verified GPU frame submitted");
+        }
+        Ok(())
     }
 }
 
@@ -468,6 +489,8 @@ struct App {
     until: Option<Instant>,
     error: Option<String>,
     control_closed: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    all_ready_reported: bool,
 }
 impl App {
     fn fail(&mut self, loop_: &ActiveEventLoop, message: String) {
@@ -481,8 +504,14 @@ impl App {
         if !self.outputs.is_empty() {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.all_ready_reported = false;
+        }
         if self.desktop {
             platform::validate_session()?;
+            #[cfg(target_os = "macos")]
+            platform::prepare_wallpaper_app()?;
             for (m, info) in displays(loop_, &self.cfg.monitors, true)? {
                 let attrs = Window::default_attributes()
                     .with_title("VoidEye Wallpaper")
@@ -596,11 +625,23 @@ impl ApplicationHandler for App {
         };
         match ev {
             WindowEvent::Resized(s) => {
+                #[cfg(target_os = "macos")]
+                if self.desktop && !platform::visible_verified(&out.window) {
+                    // This is the intentional hidden 1x1 -> full-frame stage.
+                    // Leave the GPU surface alone until the native guard has
+                    // committed; draw() then syncs the actual drawable size.
+                    return;
+                }
                 if let Err(e) = out.resize(s) {
                     self.fail(loop_, e);
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                #[cfg(target_os = "macos")]
+                if self.desktop && !platform::visible_verified(&out.window) {
+                    out.info.dpi = (96.0 * out.window.scale_factor()).round() as u32;
+                    return;
+                }
                 let s = out.window.inner_size();
                 if let Err(e) = out.resize(s) {
                     self.fail(loop_, e);
@@ -658,15 +699,26 @@ impl ApplicationHandler for App {
                 }
             }
             if self.desktop {
-                let safe = self.outputs.values().all(|o| {
+                let result = self.outputs.values().try_for_each(|o| {
                     if o.zero || o.occluded {
                         let _ = platform::poll(&o.window, &o.info);
                     }
-                    platform::healthy(&o.window)
+                    check_attachment(&o.window)
                 });
-                if !safe {
-                    self.fail(loop_, "Desktop attachment is no longer safe.".into());
+                if let Err(reason) = result {
+                    self.fail(loop_, reason);
                     return;
+                }
+                #[cfg(target_os = "macos")]
+                if !self.all_ready_reported
+                    && !self.outputs.is_empty()
+                    && self
+                        .outputs
+                        .values()
+                        .all(|o| platform::visible_verified(&o.window))
+                {
+                    self.all_ready_reported = true;
+                    eprintln!("macOS wallpaper runtime: all selected desktop outputs independently verified");
                 }
             }
         }
@@ -731,7 +783,9 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
     if desktop {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder
-            .with_activation_policy(ActivationPolicy::Accessory)
+            // Prohibited only through winit's automatic launch activation;
+            // create()/resumed safely switches to Accessory before windows.
+            .with_activation_policy(ActivationPolicy::Prohibited)
             .with_activate_ignoring_other_apps(false)
             .with_default_menu(false);
     }
@@ -769,6 +823,8 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         until: None,
         error: None,
         control_closed,
+        #[cfg(target_os = "macos")]
+        all_ready_reported: false,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     if let Some(e) = app.error {

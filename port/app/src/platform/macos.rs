@@ -20,9 +20,11 @@ struct NativeSample {
 }
 extern "C" {
     fn ve_mac_session() -> i32;
+    fn ve_mac_prepare_wallpaper_app() -> i32;
     fn ve_mac_attach(view: *mut c_void, output: u32) -> i32;
     fn ve_mac_show(view: *mut c_void) -> i32;
     fn ve_mac_reveal_state(view: *mut c_void) -> i32;
+    fn ve_mac_failure_text(view: *mut c_void, out: *mut u8, capacity: usize);
     fn ve_mac_healthy(view: *mut c_void) -> i32;
     fn ve_mac_poll(view: *mut c_void, out: *mut NativeSample);
 }
@@ -39,6 +41,7 @@ fn checked(code: i32) -> Result<(), String> {
         7 => "AppKit did not accept the requested window frame, level, or click-through policy",
         8 => "the window became key, or could not be ordered without activation",
         10 => "independent WindowServer layer/opacity verification failed",
+        11 => "the wallpaper child became active before creating any desktop window",
         _ => "AppKit rejected the desktop setup",
     };
     Err(format!(
@@ -61,6 +64,10 @@ fn with_view<T>(window: &Window, f: impl FnOnce(*mut c_void) -> T) -> Result<T, 
 pub fn validate_session() -> Result<(), String> {
     // SAFETY: accesses read-only Quartz session/display info, no borrowed input.
     checked(unsafe { ve_mac_session() })
+}
+
+pub fn prepare_wallpaper_app() -> Result<(), String> {
+    checked(unsafe { ve_mac_prepare_wallpaper_app() })
 }
 
 pub fn attributes(attrs: WindowAttributes) -> WindowAttributes {
@@ -96,6 +103,22 @@ pub fn show(window: &Window) -> Result<(), String> {
 /// refreshed at most once per second per output. An unsafe window is ordered out.
 pub fn healthy(window: &Window) -> bool {
     with_view(window, |view| unsafe { ve_mac_healthy(view) != 0 }).unwrap_or(false)
+}
+
+pub fn attachment_error(window: &Window) -> String {
+    let mut buffer = [0u8; 512];
+    match with_view(window, |view| unsafe {
+        ve_mac_failure_text(view, buffer.as_mut_ptr(), buffer.len())
+    }) {
+        Ok(()) => {
+            let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+            format!(
+                "macOS wallpaper stopped safely: {}",
+                String::from_utf8_lossy(&buffer[..len])
+            )
+        }
+        Err(e) => format!("macOS wallpaper stopped safely: {e}"),
+    }
 }
 
 /// Pending transparent windows must not render frames or act on clicks.

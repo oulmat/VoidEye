@@ -3,17 +3,21 @@
 #[path = "lease_probe.rs"]
 mod lease_probe;
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
 pub(super) struct Process {
     child: Option<Child>,
-    errors: Arc<Mutex<String>>,
+    errors: Arc<Mutex<VecDeque<String>>>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
+    drain_deadline: Option<Instant>,
 }
 impl Process {
     pub fn running(&self) -> bool {
@@ -36,12 +40,21 @@ impl Process {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
+        self.start_prepared(cmd)
+    }
+    fn start_prepared(&mut self, mut cmd: Command) -> Result<(), String> {
+        if self.running() {
+            return Ok(());
+        }
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        // Drain the pipe continuously, retaining just the most recent diagnostic.
-        self.errors = Arc::new(Mutex::new(String::new()));
+        // Keep the native reason as well as Rust's final summary; bounded
+        // storage and no pipe blockage. A new Start forgets old diagnostics.
+        self.errors = Arc::new(Mutex::new(VecDeque::new()));
+        self.drain_deadline = None;
+        self.stderr_reader = None;
         if let Some(stream) = child.stderr.take() {
             let last = self.errors.clone();
-            thread::spawn(move || {
+            self.stderr_reader = Some(thread::spawn(move || {
                 let mut stream = BufReader::new(stream);
                 let mut buf = Vec::with_capacity(4096);
                 loop {
@@ -55,11 +68,14 @@ impl Process {
                         let s = String::from_utf8_lossy(&buf);
                         let trimmed = s.trim();
                         if !trimmed.is_empty() {
-                            *message = trimmed.chars().take(500).collect();
+                            if message.len() == 6 {
+                                message.pop_front();
+                            }
+                            message.push_back(trimmed.chars().take(512).collect());
                         }
                     }
                 }
-            });
+            }));
         }
         self.child = Some(child);
         Ok(())
@@ -69,11 +85,35 @@ impl Process {
         match c.try_wait() {
             Ok(None) => None,
             Ok(Some(s)) => {
+                // try_wait can finish just before the reader sees the last
+                // bytes. Give it a short bounded drain without blocking the UI.
+                if self
+                    .stderr_reader
+                    .as_ref()
+                    .is_some_and(|r| !r.is_finished())
+                {
+                    let deadline = self
+                        .drain_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                    if Instant::now() < *deadline {
+                        return None;
+                    }
+                }
+                if let Some(reader) = self.stderr_reader.take() {
+                    if reader.is_finished() {
+                        let _ = reader.join();
+                    }
+                }
+                self.drain_deadline = None;
                 self.child.take();
                 if s.success() {
                     None
                 } else {
-                    let msg = self.errors.lock().map(|m| m.clone()).unwrap_or_default();
+                    let msg = self
+                        .errors
+                        .lock()
+                        .map(|m| m.iter().cloned().collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_default();
                     Some(format!(
                         "{} ({s}): {msg}",
                         super::strings::Label::ProcessExit.t()
@@ -106,6 +146,8 @@ impl Process {
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
             self.child = None;
+            self.stderr_reader = None;
+            self.drain_deadline = None;
         }
         Ok(())
     }

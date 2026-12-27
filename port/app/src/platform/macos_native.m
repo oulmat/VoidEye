@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
 #include "macos_server_evidence.h"
 
 typedef struct {
@@ -21,6 +23,7 @@ static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
     VERevealGate gate;
     double nextProbe;
     BOOL retriedLevel;
+    char failure[512];
 }
 @end
 @implementation VEWindowReveal
@@ -37,6 +40,20 @@ static void withdraw(NSWindow *w, VEWindowReveal *state, int phase) {
     w.alphaValue=0;
     [w orderOut:nil];
 }
+// Keep the first cause, including details needed on a different physical
+// Mac. Do not lose it when Rust tears down the window or poll runs again.
+static BOOL rejectWindow(NSWindow *w, VEWindowReveal *state, int phase, const char *format, ...) {
+    char reason[512]={0};
+    va_list args;
+    va_start(args,format);
+    vsnprintf(reason,sizeof(reason),format,args);
+    va_end(args);
+    if (state && !state->failure[0])
+        snprintf(state->failure,sizeof(state->failure),"%s",reason);
+    fprintf(stderr,"macOS attachment %s: %s\n",phase==VE_GATE_BLOCKED ? "BLOCKED" : "FAIL",reason);
+    withdraw(w,state,phase);
+    return NO;
+}
 
 // Called only on the real main event loop; never run a nested AppKit loop
 // inside winit. Verify independently with the window still fully transparent.
@@ -49,11 +66,9 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
     VEServerEvidence e=ve_server_evidence(w,w.level);
     int next=ve_gate_step(&state->gate,e.obs,now);
     if (next<0) {
-        fprintf(stderr,"macOS desktop %s: phase=%d layer=%ld (known=%d expected=%ld) alpha=%g (known=%d): %s\n",
-            next==VE_GATE_BLOCKED ? "BLOCKED" : "FAIL",was,(long)e.layer,(int)e.obs.have_layer,
-            (long)w.level,e.obs.alpha,(int)e.obs.have_alpha,e.reason);
-        withdraw(w,state,next);
-        return NO;
+        return rejectWindow(w,state,next,
+            "WindowServer phase=%d layer=%ld (known=%d expected=%ld) alpha=%g (known=%d): %s",
+            was,(long)e.layer,(int)e.obs.have_layer,(long)w.level,e.obs.alpha,(int)e.obs.have_alpha,e.reason);
     }
     if (was==VE_GATE_HIDDEN && !state->retriedLevel && e.obs.have_layer &&
         !e.obs.layer_matches && e.obs.have_alpha && e.obs.alpha==0) {
@@ -75,12 +90,17 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
         // Re-run the proof after the real resize/WindowServer transaction.
         NSScreen *screen=w.screen;
         if (!screen || !w.contentView.hidden || w.alphaValue!=0) {
-            withdraw(w,state,VE_GATE_UNSAFE);return NO;
+            return rejectWindow(w,state,VE_GATE_UNSAFE,
+                "before expansion: screen=%d hidden=%d alpha=%g",screen!=nil,w.contentView.hidden,w.alphaValue);
         }
         [w setFrame:screen.frame display:NO];
         if (!closeFrame(w.frame,screen.frame) || !w.contentView.hidden ||
             w.alphaValue!=0 || w.isKeyWindow || NSApp.isActive) {
-            withdraw(w,state,VE_GATE_UNSAFE);return NO;
+            return rejectWindow(w,state,VE_GATE_UNSAFE,
+                "after expansion: frame=(%g,%g %gx%g) target=(%g,%g %gx%g) hidden=%d alpha=%g key=%d active=%d",
+                w.frame.origin.x,w.frame.origin.y,w.frame.size.width,w.frame.size.height,
+                screen.frame.origin.x,screen.frame.origin.y,screen.frame.size.width,screen.frame.size.height,
+                w.contentView.hidden,w.alphaValue,w.isKeyWindow,NSApp.isActive);
         }
         state->nextProbe=state->gate.not_before;
         fprintf(stderr,"macOS desktop: tiny transparent layer verified; expanding hidden content and checking again.\n");
@@ -99,9 +119,10 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
         // Only now expose the drawable view: until this point neither the
         // default backing layer nor a GPU frame could cover desktop content.
         w.contentView.hidden=NO;
-        fprintf(stderr,"macOS desktop: independent layer and opaque commit verified.\n");
         state->nextProbe=0;
-        return advanceReveal(w,state,now);
+        if (!advanceReveal(w,state,now)) return NO;
+        fprintf(stderr,"macOS desktop: independent layer and opaque commit verified.\n");
+        return YES;
     }
     return YES;
 }
@@ -119,6 +140,26 @@ int ve_mac_session(void) {
     CFRelease(session);
     uint32_t count = 0;
     return (console && logged && CGGetActiveDisplayList(0, NULL, &count) == kCGErrorSuccess && count) ? 0 : 1;
+}
+// winit 0.30 invokes activateIgnoringOtherApps(false) during its launch
+// callback. Apple's false flag still permits a delayed activation. Start
+// the wallpaper event loop as Prohibited; after that callback (resumed),
+// switch to Accessory because Prohibited processes cannot create windows.
+int ve_mac_prepare_wallpaper_app(void) {
+    if (![NSThread isMainThread]) return 2;
+    @autoreleasepool {
+        @try {
+            if (!NSApp || NSApp.isActive) return 11;
+            if (NSApp.activationPolicy==NSApplicationActivationPolicyProhibited) {
+                if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]) return 3;
+            }
+            if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory) return 3;
+            return NSApp.isActive ? 11 : 0;
+        } @catch (NSException *exception) {
+            (void)exception;
+            return 9;
+        }
+    }
 }
 
 static NSScreen *screenWithID(CGDirectDisplayID display) {
@@ -240,39 +281,79 @@ int ve_mac_healthy(void *handle) {
     if (![NSThread isMainThread]) return 0;
     @autoreleasepool {
         NSWindow *w = nil;
+        VEWindowReveal *state = nil;
         @try {
             NSView *view = (__bridge NSView *)handle;
             w = view.window;
             NSNumber *wanted = w ? objc_getAssociatedObject(w, &veDisplayKey) : nil;
             NSNumber *level = w ? objc_getAssociatedObject(w, &veLevelKey) : nil;
-            VEWindowReveal *state = w ? objc_getAssociatedObject(w, &veRevealKey) : nil;
+            state = w ? objc_getAssociatedObject(w, &veRevealKey) : nil;
             NSScreen *screen = w.screen;
             if (!state || state->gate.phase<0) return 0;
+            const int phase=state->gate.phase;
             const double expectedAlpha=state->gate.phase==VE_GATE_HIDDEN ? 0 : 1;
-            BOOL valid = w && wanted && level && w.isVisible && !w.isKeyWindow && !NSApp.isActive &&
-                w.ignoresMouseEvents && w.level == level.integerValue &&
-                w.alphaValue==expectedAlpha &&
-                w.contentView && w.contentView.hidden==(state->gate.phase!=VE_GATE_VERIFIED) &&
-                [screen.deviceDescription[@"NSScreenNumber"] isEqualToNumber:wanted] &&
-                closeFrame(w.frame,state->gate.full_frame ? screen.frame : stagingFrame(screen.frame));
+            const BOOL wantHidden=phase!=VE_GATE_VERIFIED;
+            if (!w || !wanted || !level)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d missing native attachment identity",phase);
+            if (w.isKeyWindow || NSApp.isActive)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d wallpaper child acquired focus (key=%d active=%d)",phase,w.isKeyWindow,NSApp.isActive);
+            if (!w.isVisible)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit ordered the wallpaper window out",phase);
+            if (!w.ignoresMouseEvents)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit click-through disabled unexpectedly",phase);
+            if (w.level!=level.integerValue)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit layer=%ld expected=%ld",phase,(long)w.level,(long)level.integerValue);
+            if (w.alphaValue!=expectedAlpha)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit alpha=%g expected=%g",phase,w.alphaValue,expectedAlpha);
+            if (!w.contentView || w.contentView.hidden!=wantHidden)
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d drawable view exists=%d hidden=%d expected hidden=%d",
+                    phase,w.contentView!=nil,w.contentView.hidden,wantHidden);
+            NSNumber *actualDisplay=screen.deviceDescription[@"NSScreenNumber"];
+            if (!screen || ![actualDisplay isEqualToNumber:wanted])
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d selected display changed (actual=%u expected=%u, screen=%d)",
+                    phase,actualDisplay.unsignedIntValue,wanted.unsignedIntValue,screen!=nil);
+            const NSRect expectedFrame=state->gate.full_frame ? screen.frame : stagingFrame(screen.frame);
+            if (!closeFrame(w.frame,expectedFrame))
+                return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d AppKit frame=(%g,%g %gx%g) expected=(%g,%g %gx%g) full=%d",
+                    phase,w.frame.origin.x,w.frame.origin.y,w.frame.size.width,w.frame.size.height,
+                    expectedFrame.origin.x,expectedFrame.origin.y,expectedFrame.size.width,expectedFrame.size.height,
+                    state->gate.full_frame);
             const double now = NSProcessInfo.processInfo.systemUptime;
-            NSNumber *next = valid ? objc_getAssociatedObject(w, &veNextRegistryCheckKey) : nil;
-            if (valid && now >= next.doubleValue) {
-                valid = NSApp.activationPolicy == NSApplicationActivationPolicyAccessory &&
-                    ve_mac_session() == 0 && screenWithID(wanted.unsignedIntValue) &&
-                    safeWindow(w, screen,state->gate.full_frame);
+            NSNumber *next = objc_getAssociatedObject(w, &veNextRegistryCheckKey);
+            if (now >= next.doubleValue) {
+                if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d activation policy changed (%ld)",phase,(long)NSApp.activationPolicy);
+                if (ve_mac_session()!=0)
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d no logged-in local WindowServer session",phase);
+                if (!screenWithID(wanted.unsignedIntValue))
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d selected display %u is no longer online/active",phase,wanted.unsignedIntValue);
+                if (!safeWindow(w,screen,state->gate.full_frame))
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,
+                        "phase=%d desktop policy invalid (collection=0x%lx style=0x%lx layer=%ld)",
+                        phase,(unsigned long)w.collectionBehavior,(unsigned long)w.styleMask,(long)w.level);
                 objc_setAssociatedObject(w, &veNextRegistryCheckKey, @(now + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            if (!valid) {
-                withdraw(w,state,VE_GATE_UNSAFE);
-                return 0;
             }
             return advanceReveal(w,state,now) ? 1 : 0;
         } @catch (NSException *exception) {
-            (void)exception;
-            [w orderOut:nil];
-            return 0;
+            return rejectWindow(w,state,VE_GATE_UNSAFE,"AppKit exception in health check: %s",
+                exception.name.UTF8String ?: "unknown");
         }
+    }
+}
+
+// Copy a bounded error into caller-owned storage. Never return an ObjC-owned
+// string or a pointer to a temporary autoreleasepool.
+void ve_mac_failure_text(void *handle, char *out, size_t capacity) {
+    if (!out || !capacity) return;
+    snprintf(out,capacity,"%s","native attachment guard failed without a staged window");
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        @try {
+            NSWindow *w=((__bridge NSView *)handle).window;
+            VEWindowReveal *state=w ? objc_getAssociatedObject(w,&veRevealKey) : nil;
+            if (state && state->failure[0])
+                snprintf(out,capacity,"%s",state->failure);
+        } @catch (NSException *exception) { (void)exception; }
     }
 }
 
@@ -309,7 +390,10 @@ void ve_mac_poll(void *handle, VESample *out) {
                 || !w.ignoresMouseEvents || w.isKeyWindow) {
                 // A disconnected screen must not turn the old wallpaper into an
                 // overlay on another monitor. The app can rebuild on display changes.
-                withdraw(w,state,VE_GATE_UNSAFE);
+                rejectWindow(w,state,VE_GATE_UNSAFE,
+                    "input poll guard: display=%u expected=%u screen=%d click-through=%d key=%d",
+                    [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],
+                    wanted.unsignedIntValue,screen!=nil,w.ignoresMouseEvents,w.isKeyWindow);
                 return;
             }
             NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
