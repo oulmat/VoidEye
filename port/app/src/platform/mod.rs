@@ -8,6 +8,8 @@ pub struct DesktopInput {
     pub suppress_click: bool,
 }
 #[cfg(target_os = "linux")]
+pub(crate) mod linux_power;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;

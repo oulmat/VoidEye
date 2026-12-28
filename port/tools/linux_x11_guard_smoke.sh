@@ -28,6 +28,7 @@ finish() {
             echo "Openbox not running at fixture completion" >&2
         fi
         cat "$qa/openbox.log" >&2 2>/dev/null || true
+        if [ -f "$qa/power.log" ]; then tail -n 40 "$qa/power.log" >&2; fi
         xprop -root _NET_SUPPORTING_WM_CHECK _NET_CLIENT_LIST_STACKING _NET_ACTIVE_WINDOW >&2 || true
         xwininfo -root -tree >&2 || true
     fi
@@ -48,6 +49,9 @@ trap finish EXIT
 # Map the ordinary fixture while no WM exists, then let Openbox adopt it.
 # The fixture still requires real management, visibility, stacking and
 # actual press/release delivery before starting any wallpaper test.
+# Optional explicit exercise of EWMH fullscreen transitions and zero presents.
+unset VOIDEYE_POWER_TRACE
+if [ "${VOIDEYE_POWER_SMOKE:-0}" = 1 ]; then export VOIDEYE_POWER_TRACE="$qa/power.log"; fi
 export VOIDEYE_FIXTURE_READY_FILE="$qa/fixture.ready"
 "$qa/guard" "$app" "$qa/config" &
 fixture=$!

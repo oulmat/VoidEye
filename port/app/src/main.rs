@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+#[path = "../../gnome/backend.rs"]
+mod gnome;
 mod gpu;
 #[cfg(any(target_os = "macos", test))]
 mod macos_helper;
@@ -14,7 +17,7 @@ struct Options {
     duration: Option<Duration>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { Settings, Preview, Wallpaper, SelfTest, ListMonitors }
+enum Mode { #[cfg(target_os = "linux")] SessionStart, Settings, Preview, Wallpaper, SelfTest, ListMonitors }
 
 fn parse() -> Result<Option<Options>, String> {
     let mut args = std::env::args_os().skip(1);
@@ -27,6 +30,10 @@ fn parse() -> Result<Option<Options>, String> {
             "--help" | "-h" => {
                 println!("VoidEye portable prototype\n--settings | --preview | --wallpaper | --self-test | --list-monitors\n--config-dir DIRECTORY  --duration-ms N (preview/wallpaper smoke tests)");
                 return Ok(None);
+            }
+            #[cfg(target_os = "linux")]
+            "--session-start" => {
+                if mode.replace(Mode::SessionStart).is_some() {return Err("Choose only one mode".into());}
             }
             "--config-dir" => {
                 dir = Some(PathBuf::from(args.next().ok_or("--config-dir requires a directory")?));
@@ -52,6 +59,8 @@ fn parse() -> Result<Option<Options>, String> {
 }
 fn run() -> Result<(), String> {
     let Some(o) = parse()? else { return Ok(()); };
+    #[cfg(target_os = "linux")]
+    shader::linux_packs::init(o.dir.clone())?;
     #[cfg(target_os = "macos")]
     {
         let current=std::env::current_exe().map_err(|e| e.to_string())?;
@@ -73,12 +82,18 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if o.mode == Mode::Wallpaper && gnome::is_gnome_wayland() {
+        return gnome::run(o.dir, o.duration);
+    }
     match o.mode {
         Mode::SelfTest => {
             println!("{}", gpu::self_test()?);
             Ok(())
         }
         Mode::ListMonitors => wallpaper::list_monitors(),
+        #[cfg(target_os = "linux")]
+        Mode::SessionStart => settings::run_at_login(o.dir),
         Mode::Settings => settings::run(o.dir),
         Mode::Preview => wallpaper::run(o.dir, false, o.duration),
         Mode::Wallpaper => wallpaper::run(o.dir, true, o.duration),

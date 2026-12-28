@@ -139,6 +139,14 @@ impl Packs {
         // Validation supplies local source only. The caller must not enable an include handler or execute manifest commands.
         Ok((bytes, m.material_abi))
     }
+    /// A fixed file name, never a path taken from a manifest. Use exactly the same
+    /// containment, no-redirection, regular-file and size checks as the HLSL.
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn prepared_linux_payload(&self, id: &str) -> Result<Vec<u8>, String> {
+        let root = self.root(false)?;
+        let (dir, _) = self.metadata(&root, id)?;
+        read_under(&dir, "linux.vpack", 24 + 3 * 256 * 1024)
+    }
     pub fn material_abi(&self, id: &str) -> Result<u32, String> {
         if Design::from_id(id).is_some() {
             return Ok(2);

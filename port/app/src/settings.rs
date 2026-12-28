@@ -1,7 +1,11 @@
 //! The portable console owns only its children. The Windows v0.1.1 config, UI and
 //! desktop are never touched. The small monitor embeds the actual wallpaper pass.
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 mod children;
 mod controls;
+#[cfg(target_os="linux")]
+mod local_packs;
 mod displays;
 mod preview;
 mod strings;
@@ -51,7 +55,10 @@ fn native_options() -> eframe::NativeOptions {
     }
     native
 }
-pub fn run(config_dir: PathBuf) -> Result<(), String> {
+pub fn run(config_dir: PathBuf) -> Result<(), String> { run_mode(config_dir, false) }
+#[cfg(target_os = "linux")]
+pub fn run_at_login(config_dir: PathBuf) -> Result<(), String> { run_mode(config_dir, true) }
+fn run_mode(config_dir: PathBuf, _at_login: bool) -> Result<(), String> {
     let native = native_options();
     let final_error = Arc::new(Mutex::new(None));
     let err = final_error.clone();
@@ -60,11 +67,14 @@ pub fn run(config_dir: PathBuf) -> Result<(), String> {
         native,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
-            Ok(Box::new(Console::new(
+            let console = Console::new(
                 config_dir,
                 cc.wgpu_render_state.clone(),
                 err,
-            )))
+            );
+            #[cfg(target_os = "linux")]
+            let console = { let mut c = console; if _at_login { c.session_start(); } c };
+            Ok(Box::new(console))
         }),
     )
     .map_err(|e| e.to_string())?;
@@ -113,6 +123,8 @@ const TABS: [(Tab, T); 6] = [
     (Tab::Profiles, T::NavProfiles),
 ];
 struct Console {
+    #[cfg(target_os = "linux")]
+    desktop: linux_desktop::Desktop,
     dir: PathBuf,
     store: Store,
     c: Config,
@@ -125,6 +137,8 @@ struct Console {
     notice: Option<String>,
     displays: Vec<String>,
     query: Option<displays::Query>,
+    #[cfg(target_os="linux")]
+    local_packs: Vec<voideye_core::contracts::EyePackInfo>,
     reset: bool,
     profile: String,
     replace: Option<String>,
@@ -146,6 +160,8 @@ impl Console {
             c,
             tab: Tab::Looks,
             preview: state.map(Preview::new),
+            #[cfg(target_os = "linux")]
+            desktop: linux_desktop::Desktop::new(),
             wall: Process::default(),
             external: Process::default(),
             pending: None,
@@ -153,6 +169,8 @@ impl Console {
             notice,
             displays: Vec::new(),
             query: None,
+            #[cfg(target_os="linux")]
+            local_packs: Vec::new(),
             reset: false,
             profile: String::new(),
             replace: None,
@@ -280,6 +298,8 @@ impl Console {
                         ui.end_row();
                     });
                 ui.separator();
+                #[cfg(target_os="linux")]
+                self.local_pack_controls(ui);
                 ui.label(tr(T::HintResetLook));
                 let reset = if self.reset {
                     T::ButtonConfirm
@@ -356,6 +376,12 @@ impl Console {
                 self.store.remember(&self.c);
                 match self.store.load_preset(self.profile.trim(), &self.c) {
                     Ok(c) => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(id) = c.eye_pack.as_deref().filter(|id| crate::shader::linux_packs::is_local(id)) {
+                            let validation = self.preview.as_mut().ok_or_else(|| tr(T::PreviewUnavailable).to_owned())
+                                .and_then(|p| crate::shader::linux_packs::checked(id, |k| p.try_local_shader(k)).map(|_| ()));
+                            if let Err(e) = validation { self.notice = Some(e); return; }
+                        }
                         self.c = c;
                         i18n::set(self.c.language);
                         self.reset = false;
@@ -371,6 +397,8 @@ impl Console {
     }
     fn system(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr(T::SectionPerformance));
+        #[cfg(target_os = "linux")]
+        ui.checkbox(&mut self.c.gaming_mode, tr(T::PauseBehindGames));
         ui.add(egui::Slider::new(&mut self.c.fps_limit, 1..=240).text(tr(T::FpsLimit)));
         ui.add(egui::Slider::new(&mut self.c.quality, 0.25..=1.0).text(tr(T::RenderQuality)));
         ui.separator();
@@ -423,7 +451,10 @@ impl Console {
         } else {
             L::WindowsPreview.t()
         });
+        #[cfg(not(target_os = "linux"))]
         ui.label(L::Limited.t());
+        #[cfg(target_os = "linux")]
+        self.linux_session_panel(ui);
         ui.label(L::StopHint.t());
     }
     fn monitor(&mut self, ui: &mut egui::Ui) {
@@ -451,6 +482,8 @@ impl eframe::App for Console {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| eprintln!("macOS settings runtime: first UI update"));
         }
+        #[cfg(target_os = "linux")]
+        self.linux_tick(ctx);
         let before = self.c.clone();
         let now = Instant::now();
         if let Some(q) = self.query.as_mut() {

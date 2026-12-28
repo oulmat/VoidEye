@@ -73,7 +73,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxext-dev libxtst-dev pkg-config libvulkan1 mesa-vulkan-drivers xvfb xauth openbox x11-utils
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxext-dev libxtst-dev pkg-config libvulkan1 mesa-vulkan-drivers xvfb xauth openbox x11-utils python3-gi dbus-daemon libsystemd0
       - name: Install pinned native toolchain
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
@@ -122,7 +122,15 @@ jobs:
           mkdir -m 700 -p "$XDG_RUNTIME_DIR"
           "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-test"
           timeout 90s xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' env XDG_SESSION_TYPE=x11 "$app" --preview --duration-ms 2500 --config-dir "$RUNNER_TEMP/voideye-test"
-          bash port/tools/linux_x11_guard_smoke.sh "$app"
+          VOIDEYE_POWER_SMOKE=1 bash port/tools/linux_x11_guard_smoke.sh "$app"
+          python3 port/tools/test_prepare_linux_pack.py
+          mkdir -p "$RUNNER_TEMP/voideye-pack-test/eyes"
+          cp -R port/examples/neon-seam "$RUNNER_TEMP/voideye-pack-test/eyes/"
+          VOIDEYE_QA_LOCAL_PACK=neon-seam "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-pack-test"
+          python3 port/gnome/test_renderer.py "$app"
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- /usr/bin/python3 port/tools/test_linux_sni.py
+          power_test_bin="$(cargo test --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET" --no-run --message-format=json | python3 -c 'import json,sys; items=[json.loads(line) for line in sys.stdin]; paths=[m["executable"] for m in items if m.get("reason")=="compiler-artifact" and m.get("executable") and m.get("profile",{}).get("test") and m.get("target",{}).get("name")=="voideye-port"]; assert len(paths)==1, paths; print(paths[0])')"
+          /usr/bin/python3 port/tools/linux_power_bus_smoke.py "$power_test_bin"
       - name: Native Metal offscreen smoke (macOS)
         id: metal_smoke
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native_build.outcome == 'success' }}
@@ -169,6 +177,13 @@ jobs:
             mkdir -p port-out/portable
             cp "$app" port-out/portable/
             cp LICENSE port/README.md port/THIRD_PARTY_PORT_NOTICES.txt RUST-LIBRARY-COPYRIGHT.html port-out/portable/
+            python3 port/gnome/package_extension.py port-out/portable/voideye@oulmat.github.io.shell-extension.zip
+            cp port/gnome/README.md port-out/portable/GNOME.md
+            cp port/docs/KDE_WAYLAND.md port/docs/LINUX_POWER.md port/docs/LINUX_TRAY_AUTOSTART.md port-out/portable/
+            cp -R port/kde port-out/portable/kde
+            mkdir -p port-out/portable/pack-tools
+            cp port/tools/prepare_linux_pack.py port/docs/LINUX_EYE_PACKS.md port-out/portable/pack-tools/
+            cp -R port/examples/neon-seam port-out/portable/pack-tools/
             tar -C port-out/portable -czf "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.tar.gz" .
           fi
           (cd port-out && shasum -a 256 VoidEye-0.2.0-alpha.1-* > SHA256SUMS.txt)

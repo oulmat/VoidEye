@@ -207,6 +207,8 @@ impl EyeRenderer {
         r.ensure_shader(device, key)?;
         Ok(r)
     }
+    #[cfg(target_os = "linux")]
+    pub fn active_shader(&self) -> ShaderKey { self.active }
     /// Transactional switch: keep the previous active pipeline when a new one fails validation.
     pub fn ensure_shader(&mut self, device: &wgpu::Device, key: ShaderKey) -> Result<(), String> {
         if !self.cache.contains_key(&key) {
@@ -251,6 +253,13 @@ impl EyeRenderer {
                     cache: None,
                 })
             })?;
+            // Keep at most the last and the new local pipeline. Keeping the last
+            // also makes a multi-output switch reversible if another adapter rejects it.
+            #[cfg(any(target_os = "linux", all(test, windows)))]
+            if matches!(key, ShaderKey::Local(_)) {
+                let previous = self.active;
+                self.cache.retain(|k, _| !matches!(k, ShaderKey::Local(_)) || *k == previous);
+            }
             self.cache.insert(key, pipeline);
         }
         self.active = key;

@@ -27,9 +27,10 @@ Python and DXC are not required for normal builds or runtime.
     ./port/app/target/release/voideye-port --preview --config-dir /tmp/voideye-test
     ./port/app/target/release/voideye-port --settings --config-dir /tmp/voideye-test
 
-The settings window has an explicit Start/Stop wallpaper control, never
-autostarts, and owns its child. On a supported desktop, --wallpaper uses a
-nonactivating, click-through background window. It will refuse unsafe or
+The settings window has an explicit Start/Stop wallpaper control and owns its child.
+On Linux, autostart is an explicit per-user opt-in; on macOS, manual start remains
+the only option in this candidate. On a supported desktop, --wallpaper creates a
+nonactivating background or connects to an explicitly enabled desktop bridge. It will refuse unsafe or
 unsupported sessions; it never replaces the OS wallpaper or draws an
 unverified overlay over other apps.
 
@@ -38,9 +39,13 @@ unverified overlay over other apps.
   desktop integration requires a compatible X11 window manager without a
   conflicting desktop window. The separate Linux test report lists actual
   window-manager results. [Linux requirements](docs/LINUX.md) · [Native QA](docs/LINUX_QA_2026-12-27.md). Actual X11/Openbox guest test: 2 vCPU and 2 GiB, restored original framebuffer on exit. The Debian candidate requires glibc 2.39+.
-- Linux Wayland: windowed preview may work; global tracking/background mode
-  is not supported in this candidate and must fail safely. Do not grant raw
-  keyboard/mouse access as a workaround.
+- Linux Wayland: experimental native background layer-shell for suitable bare
+  compositors; normal KDE Plasma uses an opt-in wallpaper type. GNOME Shell 46/48
+  uses an explicitly enabled extension. The initial desktop bridge supports the
+  primary monitor, capped frame transport and desktop-local pointer interaction;
+  it cannot capture global pointer input. These paths require compositor-specific
+  acceptance tests. See [KDE](docs/KDE_WAYLAND.md) and [GNOME](gnome/README.md).
+  Do not grant raw keyboard/mouse access as a workaround.
 - macOS Apple Silicon / Intel: native AppKit attachment and Metal shader path
   passed native CI. Physical Finder/Spaces and downloaded-app testing remain
   required. Test bundles use ad-hoc signing and ZIP round-trip verification,
@@ -50,9 +55,15 @@ unverified overlay over other apps.
   can also be validated on Windows offscreen. The original executable and
   DirectX shaders are not replaced.
 
-External editable HLSL eye packs, system tray/autostart, gaming detection, power
-management and every compositor's desktop implementation are not at full
-Windows parity. Do not infer native wallpaper success from a GPU self-test.
+Linux now has opt-in user HLSL packs with prepared SPIR-V, optional tray and
+login startup, and power management. Fullscreen/lock detection depends on the
+compositor/session. See [packs](docs/LINUX_EYE_PACKS.md),
+[tray and login](docs/LINUX_TRAY_AUTOSTART.md), and [power](docs/LINUX_POWER.md).
+The corresponding macOS features remain on the parity roadmap; the existing
+macOS renderer/desktop attachment has not been changed in this Linux pass.
+Xfce desktop ownership coexistence, additional compositor support and full
+Wayland parity remain limited or experimental. GPU self-tests do not establish
+native desktop support.
 
 [Full port plan in Russian](docs/PORT_PLAN_RU.md) · [Shader pipeline](docs/SHADERS.md) ·
 [GPU QA](docs/GPU_VALIDATION.md)
@@ -60,3 +71,5 @@ Windows parity. Do not infer native wallpaper success from a GPU self-test.
 MIT (repository LICENSE). Portable third-party notices: THIRD_PARTY_PORT_NOTICES.txt.
 
 ![Actual X11 wallpaper framebuffer from the isolated 2-vCPU VM](docs/linux-x11-vm.png)
+
+![Actual GNOME Shell 48 wallpaper in the isolated 320×240 Wayland test guest](docs/linux-gnome48-vm.png)

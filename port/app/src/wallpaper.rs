@@ -247,6 +247,8 @@ struct Output {
     last: Instant,
     occluded: bool,
     zero: bool,
+    #[cfg(target_os = "linux")]
+    power_paused: bool,
     #[cfg(target_os = "macos")]
     first_frame_reported: bool,
 }
@@ -374,6 +376,8 @@ impl Output {
             last: now,
             occluded: false,
             zero,
+            #[cfg(target_os = "linux")]
+            power_paused: false,
             #[cfg(target_os = "macos")]
             first_frame_reported: false,
         })
@@ -408,12 +412,18 @@ impl Output {
         Ok(())
     }
 
+    fn renderable(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.power_paused { return false; }
+        !self.zero && !self.occluded
+    }
+
     fn draw(&mut self, cfg: &Config, desktop: bool, displays: usize) -> Result<(), String> {
         self.health.check()?;
         if self.retry_after.is_some_and(|t| Instant::now() < t) {
             return Ok(());
         }
-        if self.zero || self.occluded {
+        if !self.renderable() {
             self.last = Instant::now();
             return Ok(());
         }
@@ -668,6 +678,10 @@ struct App {
     reload_at: Instant,
     topology_at: Instant,
     input_at: Instant,
+    #[cfg(target_os = "linux")]
+    power: Option<platform::linux_power::SessionPower>,
+    #[cfg(target_os = "linux")]
+    power_at: Instant,
     duration: Option<Duration>,
     until: Option<Instant>,
     startup_deadline: Option<Instant>,
@@ -869,6 +883,21 @@ impl App {
         }
         let mut next = store.config();
         config::validate(&mut next);
+        #[cfg(target_os="linux")]
+        if let Some(id)=next.eye_pack.as_deref().filter(|id|crate::shader::linux_packs::is_local(id)) {
+            // Validate every device before committing an active local pack. If
+            // any rejects it, restore the actual previous pipeline on each output.
+            let previous:Vec<_>=self.outputs.iter().map(|(id,out)|(*id,out.renderer.active_shader())).collect();
+            if let Err(e)=crate::shader::linux_packs::checked(id,|key|{
+                for out in self.outputs.values_mut(){out.renderer.ensure_shader(&out.device,key)?;}
+                Ok(())
+            }){
+                for (id,key) in previous {
+                    if let Some(out)=self.outputs.get_mut(&id){out.renderer.ensure_shader(&out.device,key)?;}
+                }
+                eprintln!("{e} Previous wallpaper kept.");return Ok(());
+            }
+        }
         if next == self.cfg {
             return Ok(());
         }
@@ -1026,6 +1055,28 @@ impl ApplicationHandler for App {
                 out.soft_pacer.poll_pending(&out.device);
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(power) = self.power.as_ref().filter(|_| now >= self.power_at) {
+            self.power_at = now + Duration::from_millis(400);
+            let snapshot = power.snapshot();
+            for out in self.outputs.values_mut() {
+                let full = self.cfg.gaming_mode && !snapshot.paused(false, false)
+                    && platform::fullscreen_on_output(&out.window, &out.info);
+                let paused = snapshot.paused(self.cfg.gaming_mode, full);
+                if paused != out.power_paused {
+                    out.power_paused = paused;
+                    out.pointer.reset(now);
+                    out.animation.reset_transient_effects();
+                    out.last = now;
+                    out.last_software_black = false;
+                    eprintln!("Linux wallpaper power: {} ({}) frames={} output={}",
+                        if paused { "paused" } else { "resumed" },
+                        if snapshot.paused(false, false) { "session locked" } else if full { "foreground fullscreen" } else { "visible" },
+                        out.presented, out.info.id);
+                    if !paused { self.next = now; }
+                }
+            }
+        }
         // Software rasterization has a deliberately low FPS cap, but pointer edges
         // must not be sampled only when a GPU frame is due. No raw device events.
         if self.desktop && now >= self.input_at {
@@ -1033,7 +1084,7 @@ impl ApplicationHandler for App {
             let checked = self
                 .outputs
                 .values_mut()
-                .filter(|o| o.software.is_some() && !o.zero && !o.occluded)
+                .filter(|o| o.software.is_some() && o.renderable())
                 .try_for_each(|o| {
                     let input = platform::poll(&o.window, &o.info);
                     check_attachment(&o.window)?;
@@ -1067,6 +1118,11 @@ impl ApplicationHandler for App {
             }
             if self.desktop {
                 let result = self.outputs.values().try_for_each(|o| {
+                    #[cfg(target_os = "linux")]
+                    if o.power_paused {
+                        platform::audit_paused(&o.window);
+                        return check_attachment(&o.window);
+                    }
                     if o.zero || o.occluded {
                         let _ = platform::poll(&o.window, &o.info);
                     }
@@ -1123,16 +1179,18 @@ impl ApplicationHandler for App {
             .filter_map(|o| o.software)
             .map(|p| p.rate(self.cfg.fps_limit, self.outputs.len()))
             .fold(self.cfg.fps_limit.clamp(1, 240).min(min_refresh), u32::min);
+        #[cfg(target_os = "linux")]
+        let rate = self.power.as_ref().map_or(rate, |p| p.snapshot().cap_fps(rate));
         if now >= self.next {
             self.next = now + Duration::from_secs_f64(1.0 / rate as f64);
             for out in self.outputs.values() {
-                if !out.zero && !out.occluded {
+                if out.renderable() {
                     out.window.request_redraw();
                 }
             }
         }
         let mut wake = self.next.min(self.reload_at);
-        if self.outputs.values().all(|o| o.zero || o.occluded) {
+        if self.outputs.values().all(|o| !o.renderable()) {
             wake = self.reload_at;
         }
         if let Some(t) = self.until {
@@ -1152,7 +1210,7 @@ impl ApplicationHandler for App {
             && self
                 .outputs
                 .values()
-                .any(|o| o.software.is_some() && !o.zero && !o.occluded)
+                .any(|o| o.software.is_some() && o.renderable())
         {
             wake = wake.min(self.input_at);
         }
@@ -1160,7 +1218,14 @@ impl ApplicationHandler for App {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "kde_layer.rs"]
+mod kde_layer;
 pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if desktop && kde_layer::is_session() {
+        return kde_layer::run(config_dir, duration);
+    }
     if desktop {
         platform::validate_session()?;
     }
@@ -1222,6 +1287,10 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         reload_at: now + Duration::from_millis(250),
         topology_at: now + Duration::from_secs(1),
         input_at: now,
+        #[cfg(target_os = "linux")]
+        power: desktop.then(platform::linux_power::SessionPower::new),
+        #[cfg(target_os = "linux")]
+        power_at: now,
         duration,
         until: None,
         startup_deadline: duration.map(|_| now + Duration::from_secs(60)),

@@ -131,6 +131,8 @@ static void launch(void) {
         if(dup2(pipefd[0],STDIN_FILENO)<0)_exit(126);
         close(pipefd[0]);
         setenv("VOIDEYE_CONTROL_PIPE","1",1);
+        const char *trace = getenv("VOIDEYE_POWER_TRACE");
+        if (trace && !freopen(trace,"a",stderr)) _exit(126);
         execl(exe,exe,"--wallpaper","--duration-ms","120000","--config-dir",config_dir,(char *)NULL);
         _exit(127);
     }
@@ -207,6 +209,58 @@ static void press_on_normal(void) {
         if(!(press&&release))nap();
     }
     check(press&&release,"foreground client did not receive BOTH press and release");
+}
+// Optional acceptance on an isolated Xvfb: the compositor, rather than a
+// test-only switch in the application, actually toggles fullscreen state.
+static void ewmh_fullscreen(bool on) {
+    XEvent msg={0}; msg.xclient.type=ClientMessage; msg.xclient.display=d;
+    msg.xclient.window=normal; msg.xclient.format=32;
+    msg.xclient.message_type=XInternAtom(d,"_NET_WM_STATE",False);
+    msg.xclient.data.l[0]=on?1:0; // EWMH ADD/REMOVE
+    msg.xclient.data.l[1]=(long)XInternAtom(d,"_NET_WM_STATE_FULLSCREEN",False);
+    msg.xclient.data.l[3]=1; // normal application
+    check(XSendEvent(d,root,False,SubstructureRedirectMask|SubstructureNotifyMask,&msg)!=0,"send fullscreen request");
+    XSync(d,False);
+}
+static unsigned long long await_power_trace(const char *state, int ordinal) {
+    const char *path=getenv("VOIDEYE_POWER_TRACE"); double deadline=seconds()+6;
+    while(seconds()<deadline) {
+        char line[1024]; FILE *log=fopen(path,"r"); int count=0;
+        if(log){while(fgets(line,sizeof(line),log)) {
+            if(!strstr(line,state))continue;
+            char *at=strstr(line,"frames="); unsigned long long n;
+            if(at && sscanf(at,"frames=%llu",&n)==1 && ++count==ordinal){fclose(log);return n;}
+        }fclose(log);}
+        nap();
+    }
+    fprintf(stderr,"missing transition %d: %s\n",ordinal,state);check(false,"missing wallpaper power trace");return 0;
+}
+static void test_fullscreen_pause(void){
+    const char *pause="Linux wallpaper power: paused (foreground fullscreen)";
+    const char *resume="Linux wallpaper power: resumed (visible)";
+    ewmh_fullscreen(true); unsigned long long a=await_power_trace(pause,1);
+    check(a>0,"several already presented frames before pause");
+    double until=seconds()+1.25;while(seconds()<until)nap();press_on_normal();
+    ewmh_fullscreen(false); unsigned long long b=await_power_trace(resume,1);
+    check(a==b,"zero new GPU presentations during foreground fullscreen");
+    // A reparenting WM may restore the ordinary client centered precisely over
+    // the eye. Establish a genuinely uncovered center before inspecting pixels.
+    XMoveResizeWindow(d,normal,12,12,90,64); XSync(d,False);
+    bool visible=false; Window child=None;int nx=0,ny=0;XWindowAttributes na={0};
+    until=seconds()+12;
+    while(seconds()<until){
+        if(red_eye_visible()){visible=true;break;}
+        nap();
+    }
+    XGetWindowAttributes(d,normal,&na);XTranslateCoordinates(d,normal,root,0,0,&nx,&ny,&child);
+    fprintf(stderr,"power smoke: restored ordinary client x=%d y=%d w=%d h=%d visible-eye=%d\n",nx,ny,na.width,na.height,visible);
+    until=seconds()+1.25;while(seconds()<until)nap();ewmh_fullscreen(true);
+    unsigned long long c=await_power_trace(pause,2);
+    fprintf(stderr,"power smoke counters: A=%llu B=%llu C=%llu\n",a,b,c);
+    check(c>b,"presentation continued after leaving fullscreen");
+    check(visible,"real authored eye visible after resume");
+    ewmh_fullscreen(false);check(await_power_trace(resume,2)==c,"second fullscreen cycle also paused");
+    puts("PASS EWMH fullscreen pauses GPU submissions and resumes frame presentation; clicks retained");
 }
 static void retained_normal(void) {
     double deadline=seconds()+3;
@@ -286,6 +340,7 @@ int main(int argc,char **argv) {
     check(focus!=wallpaper&&focus!=frame(wallpaper),"wallpaper acquired keyboard focus");
     for(int i=0;i<8;++i)press_on_normal();
     puts("PASS 8 foreground press/release pairs with wallpaper mapped below");
+    if(getenv("VOIDEYE_POWER_TRACE"))test_fullscreen_pause();
     close(control);control=-1;
     check(reap(8)==0,"graceful control EOF");
     retained_normal();puts("PASS graceful shutdown keeps foreground window clickable");

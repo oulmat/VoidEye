@@ -29,7 +29,7 @@ x11rb::atom_manager! {
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK, _NET_CLIENT_LIST_STACKING,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_STATE,
         _NET_WM_STATE_BELOW, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER,
-        _NET_WM_DESKTOP, WM_PROTOCOLS, WM_TAKE_FOCUS,
+        _NET_WM_DESKTOP, _NET_ACTIVE_WINDOW, _NET_WM_STATE_FULLSCREEN, WM_PROTOCOLS, WM_TAKE_FOCUS,
     }
 }
 
@@ -498,7 +498,30 @@ pub fn attach(window: &Window) -> ResultX<()> {
     })
 }
 
+/// Only a mapped, active EWMH fullscreen client covering this output pauses it.
+/// No window titles, PID tracking, raw input or compositor configuration.
+pub(crate) fn fullscreen_on_output(window: &Window, monitor: &MonitorInfo) -> bool {
+    let Ok(w) = xid(window) else { return false };
+    x11(|x| {
+        let root = x.windows.get(&w).ok_or("Unattached surface")?.root;
+        let ids = x.prop(root, x.a._NET_ACTIVE_WINDOW, AtomEnum::WINDOW)?;
+        let Some(&id) = ids.first() else { return Ok(false) };
+        if id == NONE || id == root || x.windows.contains_key(&id) { return Ok(false); }
+        if !x.prop(id, x.a._NET_WM_STATE, AtomEnum::ATOM)?.contains(&x.a._NET_WM_STATE_FULLSCREEN) {
+            return Ok(false);
+        }
+        if x.conn.get_window_attributes(id).map_err(err)?.reply().map_err(err)?.map_state != MapState::VIEWABLE {
+            return Ok(false);
+        }
+        Ok(super::linux_power::covers_output(x.geometry(id,root)?, (monitor.left, monitor.top, monitor.width, monitor.height)))
+    }).unwrap_or(false) // target may have disappeared between EWMH requests
+}
+
+pub(crate) fn audit_paused(window: &Window) { let _ = poll_impl(window, None); }
 pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
+    poll_impl(window, Some(monitor))
+}
+fn poll_impl(window: &Window, monitor: Option<&MonitorInfo>) -> DesktopInput {
     let suppressed = DesktopInput {
         pointer: None,
         left_down: false,
@@ -521,6 +544,13 @@ pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
             }
             record.check_at = Instant::now() + Duration::from_secs(2);
         }
+        // While paused retain the click-through/WM safety audit, not the user's pointer.
+        let Some(monitor) = monitor else {
+            record.armed = false;
+            record.was_down = true; // require a new release before any click can arm
+            x.windows.insert(w, record);
+            return Ok(suppressed);
+        };
         let p = x
             .conn
             .query_pointer(root)
