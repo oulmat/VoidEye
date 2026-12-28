@@ -232,20 +232,100 @@ fn void_lens_releases_before_plasma_even_with_glitch_disabled() {
     let mut a = Animation::new(72);
     let mut s = sample(0);
     s.stress = 0.21;
-    let peak = a.frame(&m(), &c, s, 1. / 60., 1.);
-    assert_eq!(peak.clock[1], 1.);
-    let mut f = peak;
+    let mut f = a.frame(&m(), &c, s, 1. / 60., 1.);
+    assert!((0.001..0.08).contains(&f.clock[1]));
+    let mut peak = 0.0_f32;
     for _ in 0..62 {
         s.stress *= 0.975;
+        let last = f.clock[1];
         f = a.frame(&m(), &c, s, 1. / 60., 1.);
+        assert!((f.clock[1] - last).abs() < 0.15);
+        peak = peak.max(f.clock[1]);
     }
+    assert!(peak > 0.97);
     assert_eq!(f.clock[1], 0.);
     assert!(f.shape[3] > 0.25);
     s.stress += 0.2;
-    assert_eq!(a.frame(&m(), &c, s, 1. / 60., 1.).clock[1], 1.);
+    assert!(a.frame(&m(), &c, s, 1. / 60., 1.).clock[1] < 0.08);
     s.stress = 1.;
+    for i in 0..90 {
+        let g = a.frame(&m(), &c, s, 1. / 60., 1.).clock[1];
+        if i >= 20 {
+            assert!((0.99..=1.).contains(&g));
+        }
+    }
+}
+#[test]
+fn void_retrigger_keeps_gaze_and_orbits_continuous_then_clears_on_switch() {
+    let mut c = Config::default();
+    crate::config::preset(&mut c, Preset::Void);
+    c.enable_micro = false;
+    let mut a = Animation::new(73);
+    let mut s = sample(0);
     for _ in 0..90 {
-        assert_eq!(a.frame(&m(), &c, s, 1. / 60., 1.).clock[1], 1.);
+        a.frame(&m(), &c, s, 1. / 60., 1.);
+    }
+    let rest = a.frame(&m(), &c, s, 1. / 60., 1.);
+    let (mut last, mut phase) = (0.0_f32, 0.0_f32);
+    for i in 0..120 {
+        s.stress = if i == 0 || i == 28 {
+            0.24
+        } else {
+            s.stress * 0.96
+        };
+        let f = a.frame(&m(), &c, s, 1. / 60., 1.);
+        assert_eq!(f.eye, rest.eye);
+        assert_eq!(&f.motion[..2], &rest.motion[..2]);
+        assert!((f.clock[1] - last).abs() < 0.15);
+        if i == 27 {
+            assert!((0.25..0.75).contains(&f.clock[1]));
+        }
+        if i == 43 {
+            assert!(f.clock[1] > 0.95);
+        }
+        last = f.clock[1];
+        let next = a.material3_aux(&c);
+        assert!((0.0..0.09).contains(&(next - phase)));
+        phase = next;
+    }
+    s.stress = 1.;
+    for _ in 0..16 {
+        a.frame(&m(), &c, s, 1. / 60., 1.);
+    }
+    s.stress = 0.;
+    for preset in [Preset::Abyss, Preset::Void] {
+        crate::config::preset(&mut c, preset);
+        let f = a.frame(&m(), &c, s, 1. / 60., 1.);
+        assert_eq!(
+            [f.clock[1], f.shape[0], f.shape[3], a.material3_aux(&c)],
+            [0.; 4]
+        );
+    }
+}
+#[test]
+fn void_single_press_timing_is_independent_of_refresh_rate() {
+    let mut c = Config::default();
+    crate::config::preset(&mut c, Preset::Void);
+    for hz in [30, 60, 120, 144] {
+        let mut a = Animation::new(72);
+        let mut s = sample(0);
+        let mut peak_time = 0.0;
+        let mut peak = 0.0;
+        let mut release = 0.0;
+        for i in 1..=hz {
+            let t = i as f32 / hz as f32;
+            s.stress = 0.245 * ((-t / 0.64).exp() - (-t / 0.033).exp());
+            let g = a.frame(&m(), &c, s, 1. / hz as f32, 1.).clock[1];
+            if g > peak {
+                peak = g;
+                peak_time = t;
+            }
+            if g > 0. {
+                release = t;
+            }
+        }
+        assert!(peak > 0.97 && (0.24..0.39).contains(&peak_time));
+        assert!((0.79..0.99).contains(&release));
     }
 }
 #[test]

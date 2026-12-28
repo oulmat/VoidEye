@@ -80,19 +80,22 @@ fn effect_scissor(
         return Some(NORMAL);
     }
     let id = f.effects[3];
-    // Void: fullscreen cosmic black hole independent of glitch toggle
+    // Void fades to black inside these half-extents (voidPlate, q = .56 * p).
+    // Only the short tidal impulse opens the scissor, never the plasma tail.
     if (2.5..3.5).contains(&id) {
-        return if f.clock[2] < 0.995 && f.eye[3] > 0.006 {
-            None
+        let pull = f.clock[1].clamp(0., 1.);
+        return if f.clock[2] < 0.995 && f.eye[3] > 0.006 && pull > 0. {
+            Some((NORMAL.0 + 0.48 * pull, NORMAL.1 + 0.24 * pull))
         } else {
             Some(NORMAL)
         };
     }
-    // Abyss: modest expanded spatial plunge scissor independent of glitch toggle
+    // Abyss: fullscreen spatial portal during active opening/fall/braking/impact/recovery,
+    // independent of glitch toggle; tight eye scissor at rest, sleep, or closed.
     if (4.5..5.5).contains(&id) {
-        return if f.clock[2] < 0.995 && f.eye[3] > 0.006 && (f.shape[3] > 0.015 || f.shape[0] > 0.015)
-        {
-            Some((0.78, 0.56))
+        let active = f.shape[3] > 0.008 || f.shape[0] > 0.008 || f.clock[1].abs() > 0.008;
+        return if f.clock[2] < 0.995 && f.eye[3] > 0.006 && active {
+            None
         } else {
             Some(NORMAL)
         };
@@ -162,27 +165,41 @@ mod fullscreen_effect_tests {
         f.shape[3] = 0.11;
         assert_eq!(effect_scissor(&f, true, false), None);
         assert_eq!(effect_scissor(&f, false, false), Some((0.66, 0.44)));
-        // Void: fullscreen while awake even with glitch off, normal when sleeping
+        // Void: plasma alone is local, the lens opens progressively even with glitch off.
         f.effects[3] = 3.;
         f.effects[2] = 0.;
         f.clock[2] = 0.;
+        f.clock[1] = 0.;
         f.eye[3] = 1.;
-        assert_eq!(effect_scissor(&f, true, false), None);
+        assert_eq!(effect_scissor(&f, true, false), Some((0.66, 0.44)));
+        f.clock[1] = 0.5;
+        assert_eq!(effect_scissor(&f, true, false), Some((0.66 + 0.24, 0.44 + 0.12)));
         assert_eq!(effect_scissor(&f, false, false), Some((0.66, 0.44)));
         f.clock[2] = 0.996;
         assert_eq!(effect_scissor(&f, true, false), Some((0.66, 0.44)));
-        // Abyss: expanded during plunge/lag even with glitch off, normal at rest/sleep
+        f.clock[1] = 0.;
+        // Abyss: fullscreen during active portal/fall/braking/impact/recovery even with glitch off, normal at rest/sleep/closed
         f.effects[3] = 5.;
         f.clock[2] = 0.;
+        f.clock[1] = 0.;
+        f.eye[3] = 1.;
         f.shape[3] = 0.;
         f.shape[0] = 0.;
         assert_eq!(effect_scissor(&f, true, false), Some((0.66, 0.44)));
         f.shape[3] = 0.25;
-        assert_eq!(effect_scissor(&f, true, false), Some((0.78, 0.56)));
+        assert_eq!(effect_scissor(&f, true, false), None);
         assert_eq!(effect_scissor(&f, false, false), Some((0.66, 0.44)));
         f.shape[3] = 0.;
         f.shape[0] = 0.18;
-        assert_eq!(effect_scissor(&f, true, false), Some((0.78, 0.56)));
+        assert_eq!(effect_scissor(&f, true, false), None);
+        f.shape[0] = 0.;
+        f.clock[1] = -0.35;
+        assert_eq!(effect_scissor(&f, true, false), None);
+        f.clock[1] = 0.45;
+        assert_eq!(effect_scissor(&f, true, false), None);
+        f.eye[3] = 0.005;
+        assert_eq!(effect_scissor(&f, true, false), Some((0.66, 0.44)));
+        f.eye[3] = 1.;
         f.clock[2] = 0.996;
         assert_eq!(effect_scissor(&f, true, false), Some((0.66, 0.44)));
         // Corrupted: bounded expanded in calm, fullscreen on click/burst/particles, normal closed
@@ -271,18 +288,30 @@ mod fullscreen_effect_tests {
         let k_off = make(4, 0.95, 0.95, 0.0, 0., [0.97, 0.37, 0.42]);
         gpu.draw_with_look(&mut t, &k_off, &look).unwrap();
         assert_eq!(exterior_lit(&gpu.read_rgba(&t).unwrap(), 0.72), 0, "Corrupted glitch-off leaked");
-        // Void fullscreen background renders outside normal eye box while awake; sleep stays exact black
+        // Void stays inside the usual eye box until the lens opens.
         let v_awake = make(3, 0.0, 0.0, 0.0, 0., [0.89, 0.87, 0.83]);
         gpu.draw_with_look(&mut t, &v_awake, &look).unwrap();
+        assert_eq!(exterior_lit(&gpu.read_rgba(&t).unwrap(), 0.72), 0);
+        let v_pull = make(3, 0.85, 0.9, 0.0, 0., [0.89, 0.87, 0.83]);
+        gpu.draw_with_look(&mut t, &v_pull, &look).unwrap();
         let v_ext = exterior_lit(&gpu.read_rgba(&t).unwrap(), 0.72);
-        assert!(v_ext > 100, "Void cosmic canvas should populate outside normal scissor (got {v_ext})");
+        assert!(v_ext > 100, "Void tide missing exterior (got {v_ext})");
         let v_sleep = make(3, 0.95, 0.0, 0.0, 1.0, [0.89, 0.87, 0.83]);
         gpu.draw_with_look(&mut t, &v_sleep, &look).unwrap();
         assert_eq!(exterior_lit(&gpu.read_rgba(&t).unwrap(), 0.72), 0, "Void sleep leaked");
-        // Abyss expanded scissor handles plunge; calm stays inside normal scissor
+        // Abyss fullscreen portal during plunge (no corner clipping); calm/sleep stay inside normal scissor
         let a_calm = make(5, 0.0, 0.0, 0.0, 0., [0.62, 0.41, 0.94]);
         gpu.draw_with_look(&mut t, &a_calm, &look).unwrap();
         assert_eq!(exterior_lit(&gpu.read_rgba(&t).unwrap(), 0.72), 0, "Abyss calm leaked");
+        let a_full = make(5, 0.96, 0.0, 0.0, 0., [0.62, 0.41, 0.94]);
+        gpu.draw_with_look(&mut t, &a_full, &look).unwrap();
+        let a_bytes = gpu.read_rgba(&t).unwrap();
+        let a_ext = exterior_lit(&a_bytes, 0.72);
+        assert!(a_ext > 5000, "Abyss full immersion missing exterior (got {a_ext})");
+        for (cx, cy) in [(4usize, 4usize), (w as usize - 5, 4), (4, h as usize - 5), (w as usize - 5, h as usize - 5)] {
+            let i = (cy * w as usize + cx) * 4;
+            assert!(a_bytes[i] > 0 || a_bytes[i + 1] > 0 || a_bytes[i + 2] > 0, "Abyss corner ({cx},{cy}) clipped black");
+        }
         let a_sleep = make(5, 0.95, 0.0, 0.0, 1.0, [0.62, 0.41, 0.94]);
         gpu.draw_with_look(&mut t, &a_sleep, &look).unwrap();
         assert_eq!(exterior_lit(&gpu.read_rgba(&t).unwrap(), 0.72), 0, "Abyss sleep leaked");

@@ -1,8 +1,8 @@
 # VoidEye
 
-> This branch is the experimental Linux/macOS port. See [port status, build instructions and limitations](port/README.md). The stable Windows version remains on main.
+> This branch contains the Windows 0.2.0 release candidate alongside **experimental Linux and macOS builds** (0.2.0-alpha.2). See [portable build instructions and current limitations](port/README.md).
 
-Interactive eye wallpapers for Windows. The eye follows your cursor from behind the desktop icons; click and each design reacts differently.
+Interactive GPU-rendered eye wallpapers. The eye follows your cursor from behind the desktop icons; click and each design reacts differently. Windows is the primary platform; Linux and macOS are experimental.
 
 **[Download the Windows x64 portable ZIP →](https://github.com/oulmat/VoidEye/releases/latest)** · [See all nine looks](#the-nine-looks) · [Build from source](#build-from-source)
 
@@ -20,7 +20,7 @@ Closing settings leaves the wallpaper running. To stop it, choose **Exit** from 
 
 ![Gallery, left to right: Original, Crimson, Terminal; Void, Corrupted, Abyss; Lacuna / Carbon, Noctiluca / Night Lace, Rubric / Vermilion Seal.](docs/showcase/eyes.jpg)
 
-Terminal sheds glowing glyphs. Void bends light around its pupil. Rubric spins a vermilion seal. The gallery and animation above are captures of the application's GPU renderer.
+Terminal sheds glowing glyphs. Void now bends light, stars and its eyelids around a moving black hole. Abyss opens into an infinite vertical fall after repeated clicks, then restores the original eye. Rubric spins a vermilion seal. The gallery and animation above are earlier captures of the application's GPU renderer.
 
 - **Make each look your own:** choose from ten material modes, including native shading, ASCII, Braille, dots and scanlines. Adjust each look independently or reset its settings.
 - **Tune the wallpaper:** choose your monitors, frame rate and rendering quality. Gaming pause is available; autostart is opt-in.
@@ -28,7 +28,7 @@ Terminal sheds glowing glyphs. Void bends light around its pupil. Rubric spins a
 
 ## Build from source
 
-The current release targets **Windows x64**, using Rust, Win32 and Direct3D 11. Linux and macOS builds are not available.
+The Windows build targets **Windows x64**, using Rust, Win32 and Direct3D 11. For experimental Linux (Vulkan) and macOS (Metal) builds, see [portable build instructions](port/README.md).
 
 1. With [rustup](https://rustup.rs/) installed, select a Windows **GNU host toolchain** for this checkout, not just a cross-compilation target:
    ```powershell

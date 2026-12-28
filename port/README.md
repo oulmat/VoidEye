@@ -1,8 +1,8 @@
-# VoidEye portable preview (0.2.0-alpha.1)
+# VoidEye portable preview (0.2.0-alpha.2)
 
 This branch ports the native procedural wallpaper to **Linux and macOS**, with
-the stable Windows v0.1.1 application left unchanged. This is an experimental
-test candidate, not a production release.
+the shared Windows 0.2.0 animation and shader source. This is an experimental
+test candidate, not a production release. Native desktop integration is platform-specific.
 
 - Shared animation, click response, per-look settings and typed EN/RU strings.
 - The same authored nine GPU-rendered eyes plus Vesper, ten material modes,
@@ -28,8 +28,8 @@ Python and DXC are not required for normal builds or runtime.
     ./port/app/target/release/voideye-port --settings --config-dir /tmp/voideye-test
 
 The settings window has an explicit Start/Stop wallpaper control and owns its child.
-On Linux, autostart is an explicit per-user opt-in; on macOS, manual start remains
-the only option in this candidate. On a supported desktop, --wallpaper creates a
+On Linux and macOS, login startup is an explicit per-user opt-in. The macOS
+login-item capability requires macOS 13 or later and may require approval in System Settings. On a supported desktop, --wallpaper creates a
 nonactivating background or connects to an explicitly enabled desktop bridge. It will refuse unsafe or
 unsupported sessions; it never replaces the OS wallpaper or draws an
 unverified overlay over other apps.
@@ -47,19 +47,18 @@ unverified overlay over other apps.
   acceptance tests. See [KDE](docs/KDE_WAYLAND.md) and [GNOME](gnome/README.md).
   Do not grant raw keyboard/mouse access as a workaround.
 - macOS Apple Silicon / Intel: native AppKit attachment and Metal shader path
-  passed native CI. Physical Finder/Spaces and downloaded-app testing remain
+  passed native CI for the previous alpha.1 source. Recheck the new alpha.2 build before use. Physical Finder/Spaces and downloaded-app testing remain
   required. Test bundles use ad-hoc signing and ZIP round-trip verification,
   not Developer ID or notarization; Gatekeeper may reject a downloaded app.
   [Build and test on Mac](docs/MACOS.md).
-- Windows: use stable v0.1.1 for wallpaper. This branch's GPU/preview paths
-  can also be validated on Windows offscreen. The original executable and
-  DirectX shaders are not replaced.
+- Windows: this branch also contains the native 0.2.0 Direct3D 11 candidate.
+  The portable GPU/preview paths can be validated on Windows offscreen.
 
 Linux and macOS support opt-in user HLSL packs with prepared SPIR-V
-([authoring and sample](docs/LINUX_EYE_PACKS.md)). Linux also has optional tray
-and login startup, and power management. Fullscreen/lock detection depends on the
-compositor/session. See [packs](docs/LINUX_EYE_PACKS.md),
+([authoring and sample](docs/LINUX_EYE_PACKS.md)). Linux and macOS have optional tray/menu bar, login startup and power
+management. Fullscreen/lock detection depends on the compositor/session. See [packs](docs/LINUX_EYE_PACKS.md),
 [tray and login](docs/LINUX_TRAY_AUTOSTART.md), and [power](docs/LINUX_POWER.md).
+See [macOS menu bar and login](docs/MACOS_TRAY_AUTOSTART.md) and [macOS power](docs/MACOS_POWER.md).
 Native macOS pack rendering must pass the Metal smoke and physical desktop tests; the existing attachment safety policy is unchanged.
 Xfce desktop ownership coexistence, additional compositor support and full
 Wayland parity remain limited or experimental. GPU self-tests do not establish

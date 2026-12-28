@@ -1,6 +1,7 @@
-//! Replay the release-polish/design_review fixed 12 s scenario. Goldens originated
-//! in the native v0.1.1 Windows run, not the new port. This tests CPU animation,
-//! not pixel, window-manager integration, or GPU parity.
+//! Replay the release-polish/design_review fixed 12 s scenario. Unchanged goldens
+//! originated in the native v0.1.1 Windows run; Void/Abyss were refreshed by the
+//! native Windows examples/design_review.rs --dry-run (source 244009e) after
+//! their intentional motion update. Tests CPU animation, not pixel or desktop parity.
 use super::*;
 use crate::{
     animation::{look_for, Animation},

@@ -2,13 +2,13 @@ use crate::contracts::MonitorInfo;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT},
+    Foundation::{HWND, LPARAM, POINT},
     System::{SystemInformation::GetTickCount64, Threading::GetCurrentProcessId},
     UI::{
         Input::*,
         WindowsAndMessaging::{
-            GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect,
-            GetWindowThreadProcessId, IsChild, IsWindowVisible, WindowFromPoint, GA_ROOT, GW_OWNER,
+            GetAncestor, GetClassNameW, GetMessagePos, GetShellWindow, GetWindowThreadProcessId,
+            WindowFromPoint, GA_ROOT,
         },
     },
 };
@@ -51,50 +51,39 @@ pub struct Clicks {
     fresh: bool,
     idle_activity: bool,
 }
-/// Returns true when the cursor sits on our own Settings window, an owned child/dialog,
-/// or a popup menu belonging to this process (e.g. tray menu).
-fn is_own_ui_point(settings_hwnd: HWND) -> bool {
-    if settings_hwnd.is_invalid() {
+fn click_surface(class: &[u16], pid: u32, shell_pid: u32, own_pid: u32) -> bool {
+    if pid == 0 {
         return false;
     }
+    let is = |name: &str| class.iter().copied().eq(name.encode_utf16());
+    (pid == shell_pid && (is("Progman") || is("WorkerW")))
+        || (pid == own_pid && is("VoidEye.PreviewSurface.1"))
+}
+
+// Raw input arrives even when a different application owns the click.
+// Test the message point, including negative monitor coordinates. The root
+// of the Explorer icon list is a desktop host, unlike a folder or taskbar.
+fn desktop_click(settings_hwnd: HWND) -> bool {
     unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
+        let pos = GetMessagePos();
+        let hit = WindowFromPoint(POINT {
+            x: pos as i16 as i32,
+            y: (pos >> 16) as i16 as i32,
+        });
+        if hit.is_invalid() {
             return false;
         }
-        let hit = WindowFromPoint(pt);
-        if !hit.is_invalid() {
-            if hit == settings_hwnd || IsChild(settings_hwnd, hit).as_bool() {
-                return true;
-            }
-            let root = GetAncestor(hit, GA_ROOT);
-            if !root.is_invalid() {
-                if root == settings_hwnd || GetWindow(root, GW_OWNER).ok() == Some(settings_hwnd) {
-                    return true;
-                }
-                let mut cls = [0u16; 32];
-                let len = GetClassNameW(root, &mut cls);
-                if len == 6 && &cls[..6] == [b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'6' as u16, b'8' as u16] {
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(root, Some(&mut pid));
-                    if pid == GetCurrentProcessId() {
-                        return true;
-                    }
-                }
-            }
+        let root = GetAncestor(hit, GA_ROOT);
+        if root.is_invalid() || root == settings_hwnd {
+            return false;
         }
-        if IsWindowVisible(settings_hwnd).as_bool() && GetForegroundWindow() == settings_hwnd {
-            let mut wr = RECT::default();
-            if GetWindowRect(settings_hwnd, &mut wr).is_ok()
-                && pt.x >= wr.left
-                && pt.x < wr.right
-                && pt.y >= wr.top
-                && pt.y < wr.bottom
-            {
-                return true;
-            }
-        }
-        false
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(root, &mut class);
+        let mut pid = 0;
+        let mut shell_pid = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell_pid));
+        click_surface(&class[..len as usize], pid, shell_pid, GetCurrentProcessId())
     }
 }
 impl Clicks {
@@ -126,15 +115,15 @@ impl Clicks {
         self.enabled = on;
         Ok(())
     }
-    fn buttons_with_filter(&mut self, flags: u16, ms: u32, ignore_ui: bool) {
+    fn buttons_with_filter(&mut self, flags: u16, ms: u32, blocked: bool) {
         const LEFT_DOWN: u16 = 1;
         // All button-down and wheel edges count as real activity for Original's
-        // autonomous episode. Only the left-down bit outside our own UI drives click anger.
+        // autonomous episode. Only left-down on the desktop or preview drives the effect.
         const ACTIVITY: u16 = 0x0d55;
         if self.enabled && flags & ACTIVITY != 0 {
             self.idle_activity = true;
         }
-        if self.enabled && !ignore_ui && flags & LEFT_DOWN != 0 {
+        if self.enabled && !blocked && flags & LEFT_DOWN != 0 {
             self.response.press(ms, self.recovery);
             self.fresh = true;
         }
@@ -160,11 +149,11 @@ impl Clicks {
             if read == size_of::<RAWINPUT>() as u32 && raw.header.dwType == RIM_TYPEMOUSE.0 {
                 let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
                 if flags != 0 {
-                    let ignore_ui = is_own_ui_point(settings_hwnd);
+                    let blocked = flags & 1 != 0 && !desktop_click(settings_hwnd);
                     self.buttons_with_filter(
                         flags,
                         windows::Win32::UI::WindowsAndMessaging::GetMessageTime() as u32,
-                        ignore_ui,
+                        blocked,
                     );
                 }
             }
@@ -286,6 +275,22 @@ pub fn target(sample: Sample, monitor: &MonitorInfo, center: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_shell_desktop_and_own_preview_accept_clicks() {
+        let accepts = |name: &str, pid| {
+            click_surface(&name.encode_utf16().collect::<Vec<_>>(), pid, 11, 22)
+        };
+        assert!(accepts("Progman", 11));
+        assert!(accepts("WorkerW", 11));
+        assert!(accepts("VoidEye.PreviewSurface.1", 22));
+        for (name, pid) in [
+            ("Chrome_WidgetWin_1", 33), ("MozillaWindowClass", 33),
+            ("CabinetWClass", 11), ("Shell_TrayWnd", 11), ("#32768", 22),
+            ("WorkerW", 33), ("VoidEye.PreviewSurface.1", 33), ("", 0),
+        ] {
+            assert!(!accepts(name, pid), "{name}");
+        }
+    }
     #[test]
     fn ui_clicks_are_ignored_and_reset_clears_energy_before_next_desktop_click() {
         let mut clicks = Clicks::default();

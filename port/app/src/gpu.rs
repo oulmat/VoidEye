@@ -85,14 +85,24 @@ fn scissor(f: &FrameUniforms, classic: bool, particles: bool) -> Rect {
     };
     let awake = f.clock[2] < 0.995 && f.eye[3] > 0.006;
     let enabled = f.effects[2] > 0.001 && f.clock[2] < 0.85;
-    let ext = if classic && (2.5..3.5).contains(&id) && awake {
-        return full;
-    } else if classic
-        && (4.5..5.5).contains(&id)
-        && awake
-        && (f.shape[3] > 0.015 || f.shape[0] > 0.015)
-    {
-        (0.78, 0.56)
+    const NORMAL: (f32, f32) = (0.66, 0.44);
+    // Match the native D3D11 scissor and PSMain. Void's tidal impulse expands
+    // only its local gravitational field, not the quiet plasma tail.
+    let ext = if classic && (2.5..3.5).contains(&id) {
+        let pull = f.clock[1].clamp(0., 1.);
+        if awake && pull > 0. {
+            (NORMAL.0 + 0.48 * pull, NORMAL.1 + 0.24 * pull)
+        } else {
+            NORMAL
+        }
+    } else if classic && (4.5..5.5).contains(&id) {
+        // Opening, falling, signed braking/impact and recovery share one
+        // full-frame effect gate, even with the legacy glitch toggle disabled.
+        let active = f.shape[3] > 0.008 || f.shape[0] > 0.008 || f.clock[1].abs() > 0.008;
+        if awake && active {
+            return full;
+        }
+        NORMAL
     } else if classic
         && enabled
         && (((0.0..0.5).contains(&id) && f.shape[3] > 0.12 && f.eye[3] > 0.08)
@@ -338,17 +348,53 @@ mod tests {
             size(ordinary),
             "packs do not inherit legacy fullscreen"
         );
-        for id in [2., 3.] {
-            assert_eq!(size(scissor(&f(id), true, false)), (1280, 720));
-        }
+        assert_eq!(size(scissor(&f(2.), true, false)), (1280, 720));
+        let mut void = f(3.);
+        void.effects[2] = 0.;
+        // Plasma energy alone does not expand the draw.
+        void.shape[3] = 0.9;
+        assert_eq!(size(scissor(&void, true, false)), size(ordinary));
+        void.clock[1] = 0.5;
+        let expanded = scissor(&void, true, false);
+        assert!(expanded.w > ordinary.w && expanded.h > ordinary.h);
+        assert!(expanded.w < 1280 && expanded.h < 720);
+        assert_eq!(size(scissor(&void, false, false)), size(ordinary));
+        void.clock[2] = 0.995;
+        assert_eq!(size(scissor(&void, true, false)), size(ordinary));
+        void.clock[2] = 0.;
+        void.eye[3] = 0.006;
+        assert_eq!(size(scissor(&void, true, false)), size(ordinary));
         let mut corrupt = f(4.);
         assert!(scissor(&corrupt, true, false).w > ordinary.w);
         assert_eq!(size(scissor(&corrupt, true, true)), (1280, 720));
         corrupt.eye[3] = 0.;
         assert_eq!(size(scissor(&corrupt, true, true)), size(ordinary));
         let mut abyss = f(5.);
-        abyss.shape[0] = 0.02;
-        assert!(scissor(&abyss, true, false).w > ordinary.w);
+        abyss.effects[2] = 0.;
+        assert_eq!(size(scissor(&abyss, true, false)), size(ordinary));
+        // Match every signed portal/brake/impact gate, including exact threshold.
+        for (shape0, shape3, fx) in [(0.01, 0., 0.), (0., 0.01, 0.), (0., 0., -0.01), (0., 0., 0.01)] {
+            abyss.shape[0] = shape0;
+            abyss.shape[3] = shape3;
+            abyss.clock[1] = fx;
+            assert_eq!(size(scissor(&abyss, true, false)), (1280, 720));
+            assert_eq!(size(scissor(&abyss, false, false)), size(ordinary));
+        }
+        abyss.shape[0] = 0.008;
+        abyss.shape[3] = 0.008;
+        abyss.clock[1] = -0.008;
+        assert_eq!(size(scissor(&abyss, true, false)), size(ordinary));
+        abyss.shape[3] = 1.;
+        abyss.clock[2] = 0.995;
+        assert_eq!(size(scissor(&abyss, true, false)), size(ordinary));
+        abyss.clock[2] = 0.;
+        abyss.eye[3] = 0.006;
+        assert_eq!(size(scissor(&abyss, true, false)), size(ordinary));
+        // After recovery all channels must return to the same quiet eye rectangle.
+        abyss.eye[3] = 1.;
+        abyss.shape = [0.; 4];
+        abyss.clock[1] = 0.;
+        assert_eq!(size(scissor(&abyss, true, false)), size(ordinary));
     }
     #[test]
     fn scissor_clips_an_off_center_eye_to_physical_pixels() {

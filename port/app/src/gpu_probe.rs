@@ -4,15 +4,60 @@ use super::{required_limits, EyeRenderer};
 use crate::shader::{for_pack, ShaderKey};
 use std::collections::HashSet;
 use voideye_core::{
-    animation::{look_for, pose_frame},
+    animation::{look_for, pose_frame, Animation},
     config,
-    contracts::{Config, Design, MaterialMode, PreviewPose},
+    contracts::{Config, Design, FrameUniforms, MaterialMode, MonitorInfo, Preset, PreviewPose},
+    input::Pointer,
 };
 
 const WIDTH: u32 = 256;
 const HEIGHT: u32 = 144;
 const STRIDE: u32 = WIDTH * 4; // already copy aligned
 const _: () = assert!(STRIDE % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0);
+
+// Four extra low-resolution runtime frames in the ordinary stock GPU smoke.
+// A real portable input envelope drives the animation: no artificial b0 edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeStage {
+    VoidPeak,
+    AbyssImmersed,
+    AbyssImpact,
+    AbyssRecovered,
+}
+fn runtime_frame(cfg: &Config, stage: RuntimeStage) -> Result<(FrameUniforms, Animation), String> {
+    use std::time::{Duration, Instant};
+    const HZ: u32 = 120;
+    let mon = MonitorInfo {
+        id: "offscreen-effect-smoke".into(), left: 0, top: 0,
+        width: WIDTH, height: HEIGHT, refresh_hz: HZ, dpi: 96, primary: true,
+    };
+    let start = Instant::now();
+    let mut pointer = Pointer::new(start);
+    let mut anim = Animation::new(1989);
+    let mut immersed = false;
+    let mut braking = false;
+    let mut impacted = false;
+    // 20 desktop-local presses, about 83 ms apart. Sampling both edges avoids
+    // missed short clicks; the full recovery must complete within 12 seconds.
+    for i in 0..12*HZ {
+        let t = Duration::from_secs_f64(i as f64 / HZ as f64);
+        let down = (12..212).contains(&i) && (i - 12) % 10 < 2;
+        let input = pointer.sample(start + t, Some([WIDTH as i32*3/5, HEIGHT as i32/2]), down, false, cfg);
+        let frame = anim.frame(&mon, cfg, input, 1. / HZ as f32, 1.);
+        if frame.shape[3] >= 0.94 { immersed = true; }
+        if immersed && frame.clock[1] < -0.02 { braking = true; }
+        if braking && frame.clock[1] > 0.20 { impacted = true; }
+        let ready = match stage {
+            RuntimeStage::VoidPeak => frame.clock[1] >= 0.90,
+            RuntimeStage::AbyssImmersed => immersed,
+            RuntimeStage::AbyssImpact => impacted,
+            RuntimeStage::AbyssRecovered => impacted && frame.clock[1] == 0.
+                && frame.shape[0] == 0. && frame.shape[3] == 0.,
+        };
+        if ready { return Ok((frame, anim)); }
+    }
+    Err(format!("{stage:?}: click-driven runtime phase was not reached"))
+}
 
 pub fn self_test() -> Result<String, String> {
     // The animation's CPU b2 is intentionally large; leave room for debug-build frame temporaries.
@@ -125,18 +170,40 @@ fn run() -> Result<String, String> {
     }
     let mut style_signatures = HashSet::new();
     let mut nframes = 0;
+    let mut runtime_count = 0;
     for (idx, (name, mut cfg)) in designs.into_iter().enumerate() {
         renderer.ensure_shader(&device, for_pack(cfg.eye_pack.as_deref())?)?;
         cfg.size = 1.00;
         cfg.position = [0.49, 0.42]; // not symmetric: catches a severe vertical origin/scale error.
-        for (pose, mode) in [
-            (PreviewPose::Center, MaterialMode::Native),
-            (PreviewPose::Side, MaterialMode::Ascii),
-            (PreviewPose::Stress, MaterialMode::Braille),
-        ] {
+        let mut cases = vec![
+            (PreviewPose::Center, MaterialMode::Native, None),
+            (PreviewPose::Side, MaterialMode::Ascii, None),
+            (PreviewPose::Stress, MaterialMode::Braille, None),
+        ];
+        if cfg.eye_pack.is_none() {
+            let stages: &[RuntimeStage] = match cfg.preset {
+                Preset::Void => &[RuntimeStage::VoidPeak],
+                Preset::Abyss => &[RuntimeStage::AbyssImmersed, RuntimeStage::AbyssImpact, RuntimeStage::AbyssRecovered],
+                _ => &[],
+            };
+            for &stage in stages {
+                cases.push((PreviewPose::Stress, MaterialMode::Native, Some(stage)));
+            }
+        }
+        let mut runtime_hashes = HashSet::new();
+        for (pose, mode, stage) in cases {
             cfg.material.mode = mode;
-            let (f, anim) = pose_frame(&cfg, pose, WIDTH, HEIGHT);
-            let l = look_for(&cfg, 2, Some(&anim));
+            let mut effect_cfg = cfg.clone();
+            let (f, anim) = if let Some(stage) = stage {
+                effect_cfg.size = 0.60;
+                effect_cfg.enable_glitch = false;
+                effect_cfg.enable_blink = false;
+                effect_cfg.enable_micro = false;
+                runtime_frame(&effect_cfg, stage)?
+            } else {
+                pose_frame(&cfg, pose, WIDTH, HEIGHT)
+            };
+            let l = look_for(&effect_cfg, 2, Some(&anim));
             renderer.prepare(&queue, &f, &l, anim.particles_uniform());
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("eye probe render"),
@@ -217,6 +284,35 @@ fn run() -> Result<String, String> {
                 fingerprint = (fingerprint ^ u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as u64)
                     .wrapping_mul(0x100000001b3);
             }
+            if let Some(stage) = stage {
+                let rect = *renderer.rect.lock().unwrap_or_else(|e| e.into_inner());
+                let mut quiet = f;
+                quiet.shape[0] = 0.; quiet.shape[3] = 0.; quiet.clock[1] = 0.;
+                let calm = super::scissor(&quiet, true, false);
+                let mut outside_lit = 0;
+                for (i,p) in bytes.chunks_exact(4).enumerate() {
+                    let x = i as u32 % WIDTH; let y = i as u32 / WIDTH;
+                    if (x < calm.x || x >= calm.x+calm.w || y < calm.y || y >= calm.y+calm.h)
+                        && p[..3].iter().any(|&v| v > 8) { outside_lit += 1; }
+                }
+                let valid = match stage {
+                    RuntimeStage::VoidPeak => rect.w > calm.w && rect.h > calm.h
+                        && f.eye[..2] == effect_cfg.position,
+                    RuntimeStage::AbyssImmersed => rect.w == WIDTH && rect.h == HEIGHT && outside_lit >= 32,
+                    RuntimeStage::AbyssImpact => rect.w == WIDTH && rect.h == HEIGHT,
+                    RuntimeStage::AbyssRecovered => (rect.x,rect.y,rect.w,rect.h) == (calm.x,calm.y,calm.w,calm.h)
+                        && outside_lit == 0 && f.eye[..2] == effect_cfg.position,
+                };
+                if !valid || lit < 12 || !runtime_hashes.insert(fingerprint) {
+                    return Err(format!("{stage:?}: runtime GPU frame failed (lit={lit}, outside={outside_lit}, rect={}x{}, calm={}x{})",rect.w,rect.h,calm.w,calm.h));
+                }
+                report.push_str(&format!("{stage:?}: real runtime readback, lit={lit}, outside={outside_lit}, scissor={}x{}, rgba={fingerprint:016x}\n",rect.w,rect.h));
+                runtime_count += 1;
+                drop(bytes);
+                read.unmap();
+                continue;
+            }
+            // Preserve the established 30-frame D3D11 witness dataset exactly.
             if let Some(dir) = &witnesses {
                 let key = format!("{idx:02}-{pose:?}-{mode:?}");
                 let put = |suffix: &str, data: &[u8]| {
@@ -256,5 +352,9 @@ fn run() -> Result<String, String> {
         }
     }
     report.push_str(&format!("PASS {nframes} real GPU readbacks / {} distinct designs. This does not test desktop integration.\n",style_signatures.len()));
+    if nframes == 30 {
+        if runtime_count != 4 { return Err(format!("expected 4 runtime effect readbacks, got {runtime_count}")); }
+        report.push_str("PASS 4 click-driven Void/Abyss runtime GPU checkpoints (peak, immersion, impact, restoration).\n");
+    }
     Ok(report)
 }

@@ -273,7 +273,7 @@ jobs:
             # Shell uses bash -e -o pipefail; a sign/unzip/verification failure
             # must fail the step and prevent upload of an unverified archive.
             python3 -B port/tools/package_macos.py "$app" port-out/VoidEye.app --arch "$arch" \
-              --zip "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.zip" 2>&1 | tee port-out/PACKAGE_STATUS.txt
+              --zip "port-out/VoidEye-0.2.0-alpha.2-$PACKAGE-test.zip" 2>&1 | tee port-out/PACKAGE_STATUS.txt
             printf '\n--- Package verification (not notarization) ---\n' >> port-out/QA_STATUS.txt
             cat port-out/PACKAGE_STATUS.txt >> port-out/QA_STATUS.txt
             printf '\nPackaged runtime Start/Stop: requires separate runtime smoke below; no PASS inferred from packaging.\n' >> port-out/QA_STATUS.txt
@@ -288,9 +288,9 @@ jobs:
             mkdir -p port-out/portable/pack-tools
             cp port/tools/prepare_linux_pack.py port/docs/LINUX_EYE_PACKS.md port-out/portable/pack-tools/
             cp -R port/examples/neon-seam port-out/portable/pack-tools/
-            tar -C port-out/portable -czf "port-out/VoidEye-0.2.0-alpha.1-$PACKAGE-test.tar.gz" .
+            tar -C port-out/portable -czf "port-out/VoidEye-0.2.0-alpha.2-$PACKAGE-test.tar.gz" .
           fi
-          (cd port-out && shasum -a 256 VoidEye-0.2.0-alpha.1-* > SHA256SUMS.txt)
+          (cd port-out && shasum -a 256 VoidEye-0.2.0-alpha.2-* > SHA256SUMS.txt)
       - name: Packaged native settings and wallpaper Start/Stop (macOS)
         id: runtime_smoke
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.package_native.outcome == 'success' && steps.host_smoke.outputs.result == 'passed' && steps.metal_smoke.outputs.result == 'passed' }}

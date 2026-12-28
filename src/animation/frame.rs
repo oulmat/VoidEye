@@ -81,6 +81,7 @@ impl Animation {
         let damping = 1. - 0.32 * c.inertia;
         let shaped = ShapedDesign::from_config(c);
         let is_void = shaped == Some(ShapedDesign::Void);
+        let is_abyss = shaped == Some(ShapedDesign::Abyss);
         let click_stress = if c.react_clicks {
             input.stress.clamp(0., 1.) * awake
         } else {
@@ -97,8 +98,14 @@ impl Animation {
         // shaders, but clicking is still an independent user response.
         let raw_stress = click_stress.max(spontaneous);
         if c.react_clicks {
-            self.reaction
-                .step(shaped, click_stress, dt, awake, c.click_recovery);
+            self.reaction.step(
+                shaped,
+                click_stress,
+                dt,
+                awake,
+                c.click_recovery,
+                c.click_contraction,
+            );
         } else {
             self.reaction.reset(shaped);
         }
@@ -115,7 +122,7 @@ impl Animation {
         }
         let mut gaze = [self.gaze[0].p, self.gaze[1].p];
         // Zero-mean tremor never feeds velocity back into the tracking spring.
-        let tremor_scale = if is_void { 0.22 } else { 1.0 };
+        let tremor_scale = if is_void || is_abyss { 0. } else { 1.0 };
         let shake = (click_stress * click_stress * c.click_shake)
             .max(spontaneous * spontaneous * 0.72)
             * tremor_scale;
@@ -165,6 +172,10 @@ impl Animation {
         let blink = if is_void {
             // Void is a cosmic black hole, not a biological eye: no blinking while awake.
             1.
+        } else if is_abyss {
+            // Keep calm blinking and deep-sleep closing, but hold the portal wide open.
+            let p = self.reaction.abyss.portal;
+            legacy_blink + (1. - legacy_blink) * smooth(p / 0.22)
         } else if c.eye_pack.is_none() && c.preset == Preset::Original {
             let (openness, envelope) = self.original_blink.sample(t, c.blink_frequency);
             if c.enable_blink {
@@ -225,7 +236,12 @@ impl Animation {
         } else {
             0.
         };
-        let contraction = (click_stress * c.click_contraction).max(spontaneous);
+        let gravity = self.reaction.gravity.p.clamp(0., 1.);
+        let contraction = if is_void {
+            gravity * c.click_contraction
+        } else {
+            (click_stress * c.click_contraction).max(spontaneous)
+        };
         let deform = if c.enable_deformation {
             ((0.5 + 0.25 * angle(0.71).sin() + 0.25 * angle(1.19).cos()) * awake
                 + living * (0.12 * idle_angle(0.38).sin() + 0.08 * idle_angle(0.96).cos()))
@@ -255,12 +271,21 @@ impl Animation {
             ) => self.reaction.lag,
             _ => self.slit.max(smooth((contraction - 0.18) / 0.76)),
         };
+        let eye_pos = if is_abyss {
+            let cam = self.reaction.abyss.camera_offset(c.click_shake, awake, &angle);
+            [
+                (c.position[0] + cam[0]).clamp(0.02, 0.98),
+                (c.position[1] + cam[1]).clamp(0.02, 0.98),
+            ]
+        } else {
+            c.position
+        };
         let (w, h) = (m.width.max(1) as f32, m.height.max(1) as f32);
         let frame = FrameUniforms {
             screen: [w, h, 1. / w, 1. / h],
             eye: [
-                c.position[0],
-                c.position[1],
+                eye_pos[0],
+                eye_pos[1],
                 c.size,
                 blink * (1. - 0.89 * self.sleep),
             ],
@@ -273,7 +298,14 @@ impl Animation {
             clock: [
                 clock,
                 // The built-in Void uses the transient FX channel for gravity.
-                if is_void { self.reaction.lens_remaining } else { glitch.max(tearing).max(blink_fx) },
+                // Abyss uses signed braking (-brake) / impact progress (+impact_u).
+                if is_void {
+                    gravity
+                } else if is_abyss {
+                    self.reaction.abyss.clock_fx()
+                } else {
+                    glitch.max(tearing).max(blink_fx)
+                },
                 self.sleep,
                 quality.clamp(0.25, 1.),
             ],
