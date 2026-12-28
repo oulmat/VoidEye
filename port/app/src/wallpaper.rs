@@ -27,6 +27,12 @@ use winit::{
     window::{Window, WindowId},
 };
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
+#[path = "intel_metal_policy.rs"]
+pub(crate) mod intel_metal_policy;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+use intel_metal_policy as intel;
+
 pub(crate) fn shader_key(c: &Config) -> Result<ShaderKey, String> {
     crate::shader::for_pack(c.eye_pack.as_deref())
 }
@@ -253,6 +259,10 @@ struct Output {
     mac_power: platform::macos_power::OutputGate,
     #[cfg(target_os = "macos")]
     first_frame_reported: bool,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_frame: Option<IntelFrameFence>,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_first_retired: bool,
 }
 fn check_attachment(window: &Window) -> Result<(), String> {
     if platform::healthy(window) {
@@ -280,6 +290,7 @@ impl Output {
         instance: &wgpu::Instance,
         mut info: MonitorInfo,
         cfg: &Config,
+        _desktop: bool,
     ) -> Result<Self, String> {
         let surface = instance
             .create_surface(window.clone())
@@ -291,7 +302,25 @@ impl Output {
         }))
         .ok_or("No compatible rendering adapter")?;
         let software = SoftwarePolicy::from_adapter(&adapter);
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let paravirtual = _desktop && adapter.get_info().backend == wgpu::Backend::Metal
+            && intel::paravirtual_adapter(&adapter.get_info().name);
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let software = if paravirtual {
+            // Hosted Apple Paravirtual Metal labels itself DiscreteGpu.
+            // Unlike physical Intel/AMD GPUs it has extreme draw latency.
+            Some(SoftwarePolicy::for_intel_paravirtual())
+        } else {
+            software
+        };
         if let Some(policy) = software {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            if paravirtual {
+                eprintln!("Intel paravirtual Metal fallback: {} — up to {} FPS, scaled authored shader; profile unchanged",adapter.get_info().name,policy.fps);
+            } else {
+                eprintln!("CPU graphics fallback: {} — up to {} FPS, reduced resolution and shader quality; settings are unchanged",adapter.get_info().name,policy.fps);
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
             eprintln!("CPU graphics fallback: {} — up to {} FPS, reduced resolution and shader quality; settings are unchanged",adapter.get_info().name,policy.fps);
         }
         let limits = gpu::required_limits(&adapter)?;
@@ -320,12 +349,28 @@ impl Output {
         };
         let s = window.inner_size();
         let render_format = format.remove_srgb_suffix();
+        let present_mode = wgpu::PresentMode::Fifo;
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let present_mode = if paravirtual && caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            // The virtual WindowServer may delay vsync presents. The app
+            // already paces its frames; physical Intel keeps FIFO.
+            wgpu::PresentMode::Immediate
+        } else {
+            present_mode
+        };
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if _desktop && backend == wgpu::Backend::Metal {
+            eprintln!("Intel Metal output: adapter={} mode={present_mode:?} paravirtual={paravirtual}",adapter.get_info().name);
+        }
         let sc = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: s.width.max(1),
             height: s.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            desired_maximum_frame_latency: if _desktop && backend == wgpu::Backend::Metal { 1 } else { 2 },
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: if render_format == format {
@@ -384,6 +429,10 @@ impl Output {
             mac_power: platform::macos_power::OutputGate::default(),
             #[cfg(target_os = "macos")]
             first_frame_reported: false,
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            intel_frame: None,
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            intel_first_retired: false,
         })
     }
 
@@ -426,8 +475,30 @@ impl Output {
         !self.zero && !self.occluded
     }
 
-    fn draw(&mut self, cfg: &Config, desktop: bool, displays: usize) -> Result<(), String> {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    fn poll_intel_frame(&mut self) -> Result<bool, String> {
+        let empty = self.device.poll(wgpu::Maintain::Poll).is_queue_empty();
         self.health.check()?;
+        let confirmed = self.intel_frame.as_ref().map(|f| f.completed.load(Ordering::Acquire));
+        if !intel::frame_retired(empty, confirmed) {
+            return Ok(false);
+        }
+        if let Some(frame) = self.intel_frame.take() {
+            if !self.intel_first_retired {
+                self.intel_first_retired = true;
+                eprintln!("macOS wallpaper runtime: first verified GPU frame and fenced Metal presentation retired in {}ms output={}",
+                    frame.began.elapsed().as_millis(), self.info.id);
+            }
+        }
+        Ok(true)
+    }
+
+    fn draw(&mut self, cfg: &Config, desktop: bool, displays: usize, _lease_closed: &AtomicBool) -> Result<(), String> {
+        self.health.check()?;
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if desktop && _lease_closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if self.retry_after.is_some_and(|t| Instant::now() < t) {
             return Ok(());
         }
@@ -455,7 +526,7 @@ impl Output {
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         if desktop
             && self.backend == wgpu::Backend::Metal
-            && !self.device.poll(wgpu::Maintain::Poll).is_queue_empty()
+            && !self.poll_intel_frame()?
         {
             let input = platform::poll(&self.window, &self.info);
             check_attachment(&self.window)?;
@@ -508,8 +579,9 @@ impl Output {
                 self.soft_target =
                     Some(SoftwareTarget::new(&self.device, size, self.render_format)?);
                 self.last_software_black = false;
+                let scaled_kind = if cfg!(all(target_os = "macos", target_arch = "x86_64")) && self.backend == wgpu::Backend::Metal { "Scaled Metal" } else { "CPU" };
                 eprintln!(
-                    "CPU eye target: {}x{} for {}x{} output",
+                    "{scaled_kind} eye target: {}x{} for {}x{} output",
                     size[0], size[1], self.info.width, self.info.height
                 );
             }
@@ -534,6 +606,10 @@ impl Output {
         if self.backend == wgpu::Backend::Metal && !platform::enable_drawable_timeout(&self.window)?
         {
             return Err("Visible Metal surface has no independently identified drawable layer; stopped before potentially unbounded acquisition.".into());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if desktop && _lease_closed.load(Ordering::Acquire) {
+            return Ok(());
         }
         let target = match self.surface.get_current_texture() {
             Ok(t) => t,
@@ -563,6 +639,13 @@ impl Output {
         };
         self.retries = 0;
         self.retry_after = None;
+        // A lease may close during nextDrawable (bounded by the native
+        // timeout). Releasing the unsubmitted target queues no author work.
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if desktop && _lease_closed.load(Ordering::Acquire) {
+            drop(target);
+            return Ok(());
+        }
         // write_buffer stages uploads until the next submit; do NOT enqueue them for unavailable swapchain frames.
         self.renderer.prepare(
             &self.queue,
@@ -616,6 +699,18 @@ impl Output {
         let began = Instant::now();
         self.queue.submit(Some(enc.finish()));
         target.present();
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if desktop && self.backend == wgpu::Backend::Metal {
+            // WGPU 24 Metal HAL commits Present on the same MTLCommandQueue
+            // but outside wgpu's tracked submit fence. Queue a *signal-only*
+            // empty submission after it; wait for its actual completion,
+            // not just for the preceding render command or elapsed time.
+            let completed = Arc::new(AtomicBool::new(false));
+            let done = completed.clone();
+            self.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+            self.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+            self.intel_frame = Some(IntelFrameFence { began, completed });
+        }
         #[cfg(target_os = "macos")]
         if desktop {
             self.mac_power.submitted(Instant::now());
@@ -635,53 +730,23 @@ impl Output {
     }
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
-const INTEL_DRAIN_BUDGET: Duration = Duration::from_millis(650);
-#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum IntelDrainDecision {
-    Ready,
-    Wait,
-    Failed,
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+struct IntelFrameFence {
+    began: Instant,
+    completed: Arc<AtomicBool>,
 }
-#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
-fn intel_drain_decision(pending: usize, elapsed: Duration) -> IntelDrainDecision {
-    if pending == 0 {
-        IntelDrainDecision::Ready
-    } else if elapsed < INTEL_DRAIN_BUDGET {
-        IntelDrainDecision::Wait
-    } else {
-        IntelDrainDecision::Failed
-    }
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[derive(Default)]
+struct IntelLeaseSignal {
+    eof_at: std::sync::OnceLock<Instant>,
+    completed: AtomicBool,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 struct IntelLeaseDrain {
     began: Instant,
-    completed: Arc<AtomicBool>,
-}
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-impl IntelLeaseDrain {
-    fn start() -> Result<Self, String> {
-        let began = Instant::now();
-        let completed = Arc::new(AtomicBool::new(false));
-        let flag = completed.clone();
-        std::thread::Builder::new()
-            .name("intel-metal-stop-watchdog".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(3));
-                if !flag.load(Ordering::Acquire) {
-                    // This is the dedicated leased wallpaper child, not the
-                    // settings app or another process. A stalled driver must
-                    // not leave it alive. Failure is explicit: no success
-                    // marker and no attempt to free in-flight GPU resources.
-                    eprintln!("VoidEye lease: Intel Metal stop watchdog expired; terminating only this wallpaper process with failure");
-                    std::process::exit(1);
-                }
-            })
-            .map_err(|e| format!("Could not start Intel Metal stop watchdog: {e}"))?;
-        Ok(Self { began, completed })
-    }
+    withdrawn_at: Instant,
 }
 
 struct App {
@@ -710,6 +775,8 @@ struct App {
     error: Option<String>,
     control_closed: Arc<AtomicBool>,
     lease_exit_reported: bool,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_signal: Arc<IntelLeaseSignal>,
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     intel_drain: Option<IntelLeaseDrain>,
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
@@ -772,55 +839,65 @@ impl App {
             return true;
         }
         if self.intel_drain.is_none() {
-            match IntelLeaseDrain::start() {
-                Ok(drain) => {
-                    self.intel_drain = Some(drain);
-                    eprintln!("VoidEye lease: Intel Metal queue drain started (no new rendering)");
-                }
-                Err(reason) => return self.fail_intel_drain(loop_, reason),
+            let began = self.intel_signal.eof_at.get().copied().unwrap_or_else(Instant::now);
+            // Validate every committed attachment before deliberate withdrawal.
+            // Stop the owned background windows promptly, retaining the Metal
+            // surfaces/resources so in-flight work can actually finish.
+            let safe = self.outputs.values()
+                .filter(|o| platform::visible_verified(&o.window))
+                .try_for_each(|o| check_attachment(&o.window));
+            if let Err(reason) = safe {
+                return self.fail_intel_drain(loop_, reason);
+            }
+            for out in self.outputs.values() {
+                platform::stop_wallpaper(&out.window);
+            }
+            self.intel_drain = Some(IntelLeaseDrain { began, withdrawn_at: Instant::now() });
+            eprintln!("VoidEye lease: Intel Metal queue drain started; owned windows withdrawing (no new rendering)");
+        }
+        // After intentional native order-out, the old visible-alpha guard
+        // must not be used as if these windows were still visible. Confirm
+        // withdrawal, keep the genuine AppKit loop running and poll the
+        // fenced queue. No new frame, drawable, present, or GPU reset.
+        let withdrawn = self.outputs.values().all(|o| platform::wallpaper_withdrawn(&o.window));
+        let mut pending = 0;
+        let mut oldest = Duration::ZERO;
+        let mut failure = None;
+        for out in self.outputs.values_mut() {
+            if let Some(frame) = &out.intel_frame {
+                oldest = oldest.max(frame.began.elapsed());
+            }
+            let ready = if out.backend == wgpu::Backend::Metal {
+                out.poll_intel_frame()
+            } else {
+                let empty = out.device.poll(wgpu::Maintain::Poll).is_queue_empty();
+                out.health.check().map(|()| empty)
+            };
+            match ready {
+                Ok(false) => pending += 1,
+                Ok(true) => {}
+                Err(reason) => { failure = Some(reason); break; }
             }
         }
-        // Stay in the AppKit run loop while the WindowServer can still retire
-        // the in-flight drawable. Never submit more frames; only poll fences.
-        // If a committed desktop layer becomes unsafe in the meantime, close
-        // it immediately instead of waiting for the GPU.
-        let safe = self
-            .outputs
-            .values()
-            .filter(|o| platform::visible_verified(&o.window))
-            .try_for_each(|o| check_attachment(&o.window));
-        if let Err(reason) = safe {
+        if let Some(reason) = failure {
             return self.fail_intel_drain(loop_, reason);
         }
-
-        let pending = self
-            .outputs
-            .values()
-            .filter(|o| o.backend == wgpu::Backend::Metal)
-            .filter(|o| !o.device.poll(wgpu::Maintain::Poll).is_queue_empty())
-            .count();
-        // Nonblocking poll may also dispatch the GPU device-lost callback.
-        // An empty queue after failure is not a successful drain.
-        if let Err(reason) = self.outputs.values().try_for_each(|o| o.health.check()) {
-            return self.fail_intel_drain(loop_, reason);
-        }
-        let elapsed = self.intel_drain.as_ref().unwrap().began.elapsed();
-        match intel_drain_decision(pending, elapsed) {
-            IntelDrainDecision::Wait => {
+        let drain = self.intel_drain.as_ref().unwrap();
+        let elapsed = drain.began.elapsed();
+        match intel::drain_decision(pending, withdrawn, elapsed, drain.withdrawn_at.elapsed()) {
+            intel::DrainDecision::Wait => {
                 loop_.set_control_flow(ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(12)));
                 true
             }
-            IntelDrainDecision::Failed => self.fail_intel_drain(
+            intel::DrainDecision::Failed => self.fail_intel_drain(
                 loop_,
-                format!("{pending} Intel Metal output(s) still have in-flight GPU submissions after {}ms", elapsed.as_millis()),
+                format!("{pending} Intel Metal output(s) still pending (oldest fenced frame {}ms, withdrawn={withdrawn}) after {}ms since EOF",
+                        oldest.as_millis(), elapsed.as_millis()),
             ),
-            IntelDrainDecision::Ready => {
-                eprintln!("VoidEye lease: Intel Metal rendering queue drained in {}ms", elapsed.as_millis());
-                for out in self.outputs.values() {
-                    platform::stop_wallpaper(&out.window);
-                }
-                // Drop Surface/Queue/Window on the main AppKit event loop.
-                // This is real RAII cleanup, not a bypassed destructor.
+            intel::DrainDecision::Ready => {
+                eprintln!("VoidEye lease: Intel fenced Metal queue drained and native windows withdrawn in {}ms", elapsed.as_millis());
+                // Drop Surface/Queue/Window on the active AppKit loop only
+                // after real tail fences, withdrawal and a compositor turn.
                 eprintln!("VoidEye lease: Intel Metal output resource release started");
                 self.outputs.clear();
                 self.intel_outputs_released = true;
@@ -872,7 +949,7 @@ impl App {
                         .create_window(platform::attributes(attrs))
                         .map_err(|e| e.to_string())?,
                 );
-                let out = Output::new(window.clone(), &self.instance, info, &self.cfg)?;
+                let out = Output::new(window.clone(), &self.instance, info, &self.cfg, true)?;
                 #[cfg(target_os = "macos")]
                 {
                     use winit::platform::macos::MonitorHandleExtMacOS;
@@ -905,7 +982,7 @@ impl App {
                     .map_err(|e| e.to_string())?,
             );
             let info = preview_info(&window);
-            let out = Output::new(window.clone(), &self.instance, info, &self.cfg)?;
+            let out = Output::new(window.clone(), &self.instance, info, &self.cfg, false)?;
             self.outputs.insert(window.id(), out);
         }
         Ok(())
@@ -1010,6 +1087,12 @@ impl ApplicationHandler for App {
                     // unchanged until committed/resumed. draw() syncs the size.
                     return;
                 }
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if self.desktop && out.backend == wgpu::Backend::Metal && out.intel_frame.is_some() {
+                    // Metal configure can wait on queue work. The next
+                    // verified/fenced draw will sync the current size.
+                    return;
+                }
                 if let Err(e) = out.resize(s) {
                     self.fail(loop_, e);
                 }
@@ -1017,6 +1100,11 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { .. } => {
                 #[cfg(target_os = "macos")]
                 if self.desktop && (!platform::visible_verified(&out.window) || !out.mac_power.can_render()) {
+                    out.info.dpi = (96.0 * out.window.scale_factor()).round() as u32;
+                    return;
+                }
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if self.desktop && out.backend == wgpu::Backend::Metal && out.intel_frame.is_some() {
                     out.info.dpi = (96.0 * out.window.scale_factor()).round() as u32;
                     return;
                 }
@@ -1058,7 +1146,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let previous = out.presented;
-                if let Err(e) = out.draw(&self.cfg, self.desktop, displays) {
+                if let Err(e) = out.draw(&self.cfg, self.desktop, displays, &self.control_closed) {
                     self.fail(loop_, e);
                     return;
                 }
@@ -1185,7 +1273,15 @@ impl ApplicationHandler for App {
             }
             self.reload_at = now + Duration::from_millis(250);
             // Even minimized/occluded surfaces must stop promptly on an unrecoverable device failure.
-            for o in self.outputs.values() {
+            for o in self.outputs.values_mut() {
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if self.desktop && o.backend == wgpu::Backend::Metal {
+                    if let Err(e) = o.poll_intel_frame() {
+                        self.fail(loop_, e);
+                        return;
+                    }
+                    continue;
+                }
                 let _ = o.device.poll(wgpu::Maintain::Poll);
                 if let Err(e) = o.health.check() {
                     self.fail(loop_, e);
@@ -1349,8 +1445,12 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
     }
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let control_closed = Arc::new(AtomicBool::new(false));
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let intel_signal = Arc::new(IntelLeaseSignal::default());
     if std::env::var("VOIDEYE_CONTROL_PIPE").as_deref() == Ok("1") {
         let flag = control_closed.clone();
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let signal = intel_signal.clone();
         let proxy = event_loop.create_proxy();
         std::thread::Builder::new()
             .name("wallpaper-control".into())
@@ -1365,11 +1465,27 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
                         Ok(_) => {}
                     }
                 }
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if desktop {
+                    let _ = signal.eof_at.set(Instant::now());
+                }
                 flag.store(true, Ordering::Release);
                 eprintln!("VoidEye lease: controller pipe closed");
                 // Wake Winit even while an occluded output is sleeping.
                 // The atomic still covers a closed or already-exiting loop.
                 let _ = proxy.send_event(());
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if desktop {
+                    // Arm at *actual EOF*, not after a potentially stalled
+                    // main-thread drawable call. This serves only our own
+                    // dedicated wallpaper child; no other process is touched.
+                    let since_eof = signal.eof_at.get().unwrap().elapsed();
+                    std::thread::sleep(intel::EXIT_WATCHDOG.saturating_sub(since_eof));
+                    if !signal.completed.load(Ordering::Acquire) {
+                        eprintln!("VoidEye lease: Intel Metal EOF watchdog expired; teardown unverified, terminating owned child with failure");
+                        std::process::exit(1);
+                    }
+                }
             })
             .map_err(|e| format!("Control monitor: {e}"))?;
     }
@@ -1400,6 +1516,8 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         control_closed,
         lease_exit_reported: false,
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        intel_signal,
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         intel_drain: None,
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         intel_abandon_teardown: false,
@@ -1422,9 +1540,7 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         app.outputs.clear();
         eprintln!("VoidEye lease: output teardown completed");
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        if let Some(drain) = &app.intel_drain {
-            drain.completed.store(true, Ordering::Release);
-        }
+        app.intel_signal.completed.store(true, Ordering::Release);
     }
     result.map_err(|e| e.to_string())?;
     if let Some(e) = app.error {
@@ -1482,25 +1598,6 @@ pub fn list_monitors() -> Result<(), String> {
 #[cfg(test)]
 mod gpu_surfaces {
     use super::*;
-    #[test]
-    fn intel_drain_never_claims_pending_work_complete() {
-        assert_eq!(
-            intel_drain_decision(0, Duration::ZERO),
-            IntelDrainDecision::Ready
-        );
-        assert_eq!(
-            intel_drain_decision(1, INTEL_DRAIN_BUDGET - Duration::from_millis(1)),
-            IntelDrainDecision::Wait
-        );
-        assert_eq!(
-            intel_drain_decision(1, INTEL_DRAIN_BUDGET),
-            IntelDrainDecision::Failed
-        );
-        assert_eq!(
-            intel_drain_decision(0, INTEL_DRAIN_BUDGET),
-            IntelDrainDecision::Ready
-        );
-    }
     #[test]
     fn hdr_does_not_shadow_a_usable_sdr_format() {
         use wgpu::TextureFormat::*;

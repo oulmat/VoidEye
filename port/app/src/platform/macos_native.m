@@ -582,6 +582,36 @@ void ve_mac_stop_wallpaper(void *handle) {
     }
 }
 
+#if defined(__x86_64__)
+// Intentional withdrawal during an Intel Metal lease drain. The old visible
+// proof has ended: do not call the opaque-layer gate on this withdrawn window.
+// Check only the owned attached NSWindow; a retained WindowServer record
+// must not report it onscreen and nontransparent. Keep all resources until
+// the independent GPU fence retires. Never order or activate anything here.
+int ve_mac_wallpaper_withdrawn(void *handle) {
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        @try {
+            NSWindow *w=((__bridge NSView *)handle).window;
+            NSNumber *display=w ? objc_getAssociatedObject(w,&veDisplayKey) : nil;
+            NSNumber *level=w ? objc_getAssociatedObject(w,&veLevelKey) : nil;
+            if (!w || !display || !level || !w.contentView || !w.contentView.hidden ||
+                w.isVisible || w.alphaValue!=0 || w.isKeyWindow ||
+                !w.ignoresMouseEvents || !noWallpaperFocus()) return 0;
+            VEServerEvidence e=ve_server_evidence(w,level.integerValue);
+            if (e.onscreen && (!e.obs.have_alpha || e.obs.alpha!=0)) return 0;
+            // A gone/offscreen WindowServer record is expected after an
+            // intentional order-out; local hidden/alpha-zero evidence and
+            // prior committed native proof are still mandatory.
+            return 1;
+        } @catch (NSException *exception) {
+            (void)exception;
+            return 0;
+        }
+    }
+}
+#endif
+
 // 1/2 = transparent/pending commit; 3 = independent safe visible commit;
 // -1 observed failure; -2 absent independent evidence; 0 not staged.
 int ve_mac_reveal_state(void *handle) {

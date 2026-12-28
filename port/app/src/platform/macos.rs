@@ -27,6 +27,8 @@ extern "C" {
     fn ve_mac_failure_text(view: *mut c_void, out: *mut u8, capacity: usize);
     fn ve_mac_enable_drawable_timeout(view: *mut c_void) -> i32;
     fn ve_mac_stop_wallpaper(view: *mut c_void);
+    #[cfg(target_arch = "x86_64")]
+    fn ve_mac_wallpaper_withdrawn(view: *mut c_void) -> i32;
     fn ve_mac_healthy(view: *mut c_void) -> i32;
     fn ve_mac_poll(view: *mut c_void, out: *mut NativeSample);
 }
@@ -93,6 +95,12 @@ pub fn enable_drawable_timeout(window: &Window) -> Result<bool, String> {
 /// Stop the app's own wallpaper only, without invoking key-order/activation.
 pub fn stop_wallpaper(window: &Window) {
     let _ = with_view(window, |view| unsafe { ve_mac_stop_wallpaper(view) });
+}
+
+/// Intentional order-out proof for Intel while the tail fence is retiring.
+#[cfg(target_arch = "x86_64")]
+pub fn wallpaper_withdrawn(window: &Window) -> bool {
+    with_view(window, |view| unsafe { ve_mac_wallpaper_withdrawn(view) != 0 }).unwrap_or(false)
 }
 
 pub fn attributes(attrs: WindowAttributes) -> WindowAttributes {

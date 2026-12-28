@@ -18,6 +18,8 @@ pub(super) struct Process {
     errors: Arc<Mutex<VecDeque<String>>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
     drain_deadline: Option<Instant>,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_wallpaper: bool,
 }
 impl Process {
     pub fn running(&self) -> bool {
@@ -43,7 +45,10 @@ impl Process {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        self.start_prepared(cmd)
+        self.start_prepared(cmd)?;
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        { self.intel_wallpaper = mode == "--wallpaper"; }
+        Ok(())
     }
     fn start_prepared(&mut self, mut cmd: Command) -> Result<(), String> {
         if self.running() {
@@ -127,6 +132,10 @@ impl Process {
         }
     }
     pub fn stop(&mut self) -> io::Result<()> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if self.intel_wallpaper {
+            return self.stop_intel_wallpaper();
+        }
         if let Some(child) = self.child.as_mut() {
             // EOF is a private, one-way lease: a crash of this controller also
             // closes the writer. Allow normal winit teardown before fallback.
@@ -151,6 +160,60 @@ impl Process {
             self.child = None;
             self.stderr_reader = None;
             self.drain_deadline = None;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    fn stop_intel_wallpaper(&mut self) -> io::Result<()> {
+        use crate::wallpaper::intel_metal_policy::{CONTROLLER_STOP, CONTROLLER_KILL_REAP};
+        let Some(child) = self.child.as_mut() else { return Ok(()); };
+        // Same private EOF lease, but let the real tail fence and active native
+        // run loop retire (the child has its own 4.2s EOF watchdog). The 750ms
+        // generic grace period used to kill this still-draining Intel child.
+        drop(child.stdin.take());
+        let deadline = Instant::now()+CONTROLLER_STOP;
+        let mut forced = false;
+        let status = 'await_exit: loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                // A race with normal exit is fine, never kill another PID.
+                if let Err(e) = child.kill() {
+                    if let Some(status) = child.try_wait()? { break status; }
+                    return Err(e);
+                }
+                forced = true;
+                let reap = Instant::now()+CONTROLLER_KILL_REAP;
+                loop {
+                    if let Some(status) = child.try_wait()? { break 'await_exit status; }
+                    if Instant::now() >= reap {
+                        // Retain the owned child handle for later poll/reap;
+                        // don't block the console indefinitely or claim Stop.
+                        return Err(io::Error::new(io::ErrorKind::TimedOut,
+                            "Intel Metal wallpaper did not exit after bounded Stop and forced termination."));
+                    }
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
+            thread::sleep(Duration::from_millis(12));
+        };
+        self.child = None;
+        self.drain_deadline = None;
+        self.intel_wallpaper = false;
+        if let Some(reader) = self.stderr_reader.take() {
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
+        if forced || !status.success() {
+            let tail = self.errors.lock()
+                .map(|messages| messages.iter().cloned().collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "Intel Metal wallpaper did not stop cleanly ({status}{}).\n{tail}",
+                if forced { ", forced termination" } else { "" })));
         }
         Ok(())
     }

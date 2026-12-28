@@ -19,6 +19,9 @@ import time
 COMMIT="macOS desktop: independent layer and opaque commit verified."
 READY="macOS wallpaper runtime: all selected desktop outputs independently verified"
 PRESENT="macOS wallpaper runtime: first verified GPU frame submitted"
+INTEL_RETIRED="macOS wallpaper runtime: first verified GPU frame and fenced Metal presentation retired"
+INTEL_DRAINED="VoidEye lease: Intel fenced Metal queue drained and native windows withdrawn"
+INTEL_RELEASED="VoidEye lease: Intel Metal output resources released on active AppKit loop"
 SETTINGS="macOS settings runtime: first UI update"
 AGENT=("macOS wallpaper runtime: launch bundle=io.github.oulmat.voideye.wallpaper, "
        "LaunchServices=io.github.oulmat.voideye.wallpaper, accessory/no-activation")
@@ -27,7 +30,7 @@ LEASE_STOP="VoidEye lease: main loop accepted stop"
 LEASE_LOOP="VoidEye lease: event loop returned"
 LEASE_DROP="VoidEye lease: output teardown completed"
 LEASE_MARKERS=(LEASE_EOF,LEASE_STOP,LEASE_LOOP,LEASE_DROP)
-MARKERS=(COMMIT,READY,PRESENT,SETTINGS,AGENT,*LEASE_MARKERS)
+MARKERS=(COMMIT,READY,PRESENT,INTEL_RETIRED,INTEL_DRAINED,INTEL_RELEASED,SETTINGS,AGENT,*LEASE_MARKERS)
 
 # The hosted Intel machine has repeatedly taken far longer to start the
 # already-compiled GUI/Metal process. Wait for actual evidence, never turn a
@@ -194,6 +197,12 @@ def one_start(binary,cfg,peer=None,slow_intel=False):
         markers,_=wallpaper.snapshot()
         if COMMIT not in markers or AGENT not in markers:
             raise RuntimeError("runtime reported readiness without distinct background bundle identity and WindowServer commit evidence\n"+wallpaper.diagnostic())
+        if slow_intel:
+            # The first submit marker alone is not rendering/presentation
+            # completion. Require a real post-present Metal fence on Intel;
+            # a permanently occluded or wedged runner fails honestly.
+            wallpaper.wait_marker(INTEL_RETIRED,40,peer=peer)
+            print("Intel: first verified frame and post-present Metal fence retired before Stop.",flush=True)
         # Keep ticking for a full second after native commit: checks actual
         # runtime health, not just a successful standalone AppKit test.
         until=time.monotonic()+1
@@ -204,7 +213,9 @@ def one_start(binary,cfg,peer=None,slow_intel=False):
             time.sleep(.05)
         first_frame=PRESENT in wallpaper.snapshot()[0]
         wallpaper.close_lease()
-        _,tail=wallpaper.snapshot()
+        markers,tail=wallpaper.snapshot()
+        if slow_intel and not {INTEL_DRAINED,INTEL_RELEASED}.issubset(markers):
+            raise RuntimeError("Intel child exited without the real final Metal fence/withdrawal and active-AppKit release evidence\n"+wallpaper.diagnostic())
     print("\n".join(tail),flush=True)
     print("PASS: verified native attachment remained alive; private lease closed and the child exited 0.",
           "First GPU submission observed." if first_frame else

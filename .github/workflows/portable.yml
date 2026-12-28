@@ -86,6 +86,55 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustup target add "$TARGET" --toolchain "$RUSTUP_TOOLCHAIN"
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+      # Optional Intel dependency cache. Only trusted port-branch pushes;
+      # no credentials, whole home, cross-platform or pull-request cache.
+      - name: Fingerprint Intel SDK and toolchain
+        id: intel_cache_fingerprint
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') }}
+        continue-on-error: true
+        run: |
+          sdk="$({ xcodebuild -version; xcrun --sdk macosx --show-sdk-version; xcrun --sdk macosx --show-sdk-path; sw_vers; rustc -Vv; printf '%s\n' "${MACOSX_DEPLOYMENT_TARGET:-default}"; } | shasum -a 256 | cut -d ' ' -f1)"
+          test "${#sdk}" = 64
+          echo "sdk=$sdk" >> "$GITHUB_OUTPUT"
+      - name: Restore Intel Cargo registry cache
+        id: intel_cache_registry
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0, official tag
+        with:
+          path: ~/.cargo/registry
+          key: voideye-intel-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+          fail-on-cache-miss: false
+      - name: Restore Intel compiled dependency cache
+        id: intel_cache_target
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && steps.intel_cache_fingerprint.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: port/app/target
+          key: voideye-intel-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.intel_cache_fingerprint.outputs.sdk }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+          fail-on-cache-miss: false
+      - name: Invalidate all cached VoidEye application artifacts
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') }}
+        env:
+          REGISTRY_RESTORE: ${{ steps.intel_cache_registry.outcome }}
+          TARGET_HIT: ${{ steps.intel_cache_target.outputs.cache-hit }}
+        run: |
+          # A failed restore can leave partial files on the disposable runner.
+          # Registry credentials and Cargo config are outside this exact path.
+          if [ "$REGISTRY_RESTORE" = failure ]; then
+            rm -rf -- "$HOME/.cargo/registry"
+          fi
+          if [ "$TARGET_HIT" = true ]; then
+            # Explicitly rebuild app/core from this checkout, including the
+            # native build script and shader inputs, even on an exact cache hit.
+            if ! cargo clean --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET" -p voideye-port -p voideye-port-core; then
+              echo "::warning::Could not isolate cached app/core artifacts; clearing this CI target directory."
+              cargo clean --manifest-path port/app/Cargo.toml
+            fi
+          elif [ -d "$CARGO_TARGET_DIR" ]; then
+            cargo clean --manifest-path port/app/Cargo.toml
+          fi
       - name: Verify authored shader inputs
         id: shader_inputs
         run: python3 port/tools/shaders.py verify
@@ -141,6 +190,23 @@ jobs:
           cargo test --locked --release --manifest-path port/core/Cargo.toml --target "$TARGET"
           cargo test --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
           cargo build --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
+      # Persist compiled dependencies now, independently of any later native
+      # desktop/Metal/runtime failure. Caches are immutable per dependency key;
+      # only the first successful build for a dependency/SDK combination saves.
+      - name: Save Intel Cargo registry cache
+        if: ${{ !cancelled() && runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && steps.native_build.outcome == 'success' && steps.intel_cache_registry.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry
+          key: voideye-intel-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+      - name: Save Intel compiled dependency cache
+        if: ${{ !cancelled() && runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && steps.native_build.outcome == 'success' && steps.intel_cache_fingerprint.outcome == 'success' && steps.intel_cache_target.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: port/app/target
+          key: voideye-intel-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.intel_cache_fingerprint.outputs.sdk }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
       - name: Linux software Vulkan and isolated X11 preview
         if: runner.os == 'Linux'
         run: |

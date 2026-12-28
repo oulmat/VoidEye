@@ -1,5 +1,6 @@
-//! Explicit low-cost path for CPU rasterizers (llvmpipe/lavapipe/WARP).
-//! The saved Config and hardware render path are never changed.
+//! Explicit low-cost path for CPU rasterizers (llvmpipe/lavapipe/WARP) and
+//! positively identified paravirtual Intel Metal. The saved Config and normal
+//! physical-GPU render path are never changed.
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -25,6 +26,12 @@ impl SoftwarePolicy {
                 .map(|n| n.get())
                 .unwrap_or(2),
         ))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    pub(crate) fn for_intel_paravirtual() -> Self {
+        // Reuse the tested scaled authored render and measured duty pacer
+        // only for a positively identified virtual Metal device.
+        Self { max_edge: 384, fps: 4 }
     }
     fn for_cores(cores: usize) -> Self {
         if cores <= 2 {

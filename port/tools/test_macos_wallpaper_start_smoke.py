@@ -6,8 +6,8 @@ import io
 import subprocess
 import threading
 import unittest
-from unittest.mock import Mock
-from macos_wallpaper_start_smoke import Owned, LEASE_MARKERS, LEASE_EOF, startup_limits, cleanup_limits
+from unittest.mock import Mock, patch
+from macos_wallpaper_start_smoke import Owned, LEASE_MARKERS, LEASE_EOF, startup_limits, cleanup_limits, INTEL_RETIRED, INTEL_DRAINED, INTEL_RELEASED, PRESENT, READY, COMMIT, AGENT, one_start
 
 
 def fixture(status=0, markers=LEASE_MARKERS, timeout=False, mode="--wallpaper", slow_intel=False):
@@ -114,6 +114,33 @@ class LeaseTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError,"owned process cleanup failed"):
             with peer:
                 pass
+
+    def test_intel_requires_tail_retirement_and_arm_keeps_previous_behavior(self):
+        for slow in [False,True]:
+            child=Mock()
+            child.__enter__=Mock(return_value=child)
+            child.__exit__=Mock(return_value=False)
+            child.snapshot.return_value=({READY,COMMIT,AGENT,PRESENT,INTEL_RETIRED,INTEL_DRAINED,INTEL_RELEASED}, [])
+            with patch("macos_wallpaper_start_smoke.Owned",return_value=child), \
+                 patch("macos_wallpaper_start_smoke.time.monotonic",side_effect=[0,2]), \
+                 patch("builtins.print"):
+                one_start("/owned", "/cfg", slow_intel=slow)
+            required=[call.args[0] for call in child.wait_marker.call_args_list]
+            self.assertEqual(required,[READY,INTEL_RETIRED] if slow else [READY])
+            child.close_lease.assert_called_once()
+
+    def test_intel_zero_exit_without_drain_proof_is_failure(self):
+        child=Mock()
+        child.__enter__=Mock(return_value=child)
+        child.__exit__=Mock(return_value=False)
+        child.snapshot.return_value=({READY,COMMIT,AGENT,PRESENT,INTEL_RETIRED}, [])
+        child.diagnostic.return_value="observed test markers"
+        with patch("macos_wallpaper_start_smoke.Owned",return_value=child), \
+             patch("macos_wallpaper_start_smoke.time.monotonic",side_effect=[0,2]), \
+             patch("builtins.print"), \
+             self.assertRaisesRegex(RuntimeError,"without the real final Metal fence"):
+            one_start("/owned", "/cfg", slow_intel=True)
+        child.close_lease.assert_called_once()
 
     def test_peer_death_during_startup_fails_immediately(self):
         child=fixture(markers=[])
