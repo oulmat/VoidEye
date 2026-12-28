@@ -250,6 +250,8 @@ struct Output {
     #[cfg(target_os = "linux")]
     power_paused: bool,
     #[cfg(target_os = "macos")]
+    mac_power: platform::macos_power::OutputGate,
+    #[cfg(target_os = "macos")]
     first_frame_reported: bool,
 }
 fn check_attachment(window: &Window) -> Result<(), String> {
@@ -379,6 +381,8 @@ impl Output {
             #[cfg(target_os = "linux")]
             power_paused: false,
             #[cfg(target_os = "macos")]
+            mac_power: platform::macos_power::OutputGate::default(),
+            #[cfg(target_os = "macos")]
             first_frame_reported: false,
         })
     }
@@ -415,6 +419,10 @@ impl Output {
     fn renderable(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.power_paused { return false; }
+        #[cfg(target_os = "macos")]
+        if !self.mac_power.can_render() {
+            return false;
+        }
         !self.zero && !self.occluded
     }
 
@@ -428,6 +436,11 @@ impl Output {
             return Ok(());
         }
         let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        if desktop && (!self.mac_power.frame_due(now) || platform::macos_power::output(&self.window).sleeping()) {
+            self.last = now;
+            return Ok(());
+        }
         if let Some(policy) = self.software {
             if !self
                 .soft_pacer
@@ -603,6 +616,10 @@ impl Output {
         let began = Instant::now();
         self.queue.submit(Some(enc.finish()));
         target.present();
+        #[cfg(target_os = "macos")]
+        if desktop {
+            self.mac_power.submitted(Instant::now());
+        }
         if self.software.is_some() {
             self.soft_pacer.submitted(began, &self.queue);
             self.last_software_black = black;
@@ -682,6 +699,10 @@ struct App {
     power: Option<platform::linux_power::SessionPower>,
     #[cfg(target_os = "linux")]
     power_at: Instant,
+    #[cfg(target_os = "macos")]
+    mac_power: platform::macos_power::Snapshot,
+    #[cfg(target_os = "macos")]
+    mac_power_at: Instant,
     duration: Option<Duration>,
     until: Option<Instant>,
     startup_deadline: Option<Instant>,
@@ -778,6 +799,11 @@ impl App {
             .filter(|o| o.backend == wgpu::Backend::Metal)
             .filter(|o| !o.device.poll(wgpu::Maintain::Poll).is_queue_empty())
             .count();
+        // Nonblocking poll may also dispatch the GPU device-lost callback.
+        // An empty queue after failure is not a successful drain.
+        if let Err(reason) = self.outputs.values().try_for_each(|o| o.health.check()) {
+            return self.fail_intel_drain(loop_, reason);
+        }
         let elapsed = self.intel_drain.as_ref().unwrap().began.elapsed();
         match intel_drain_decision(pending, elapsed) {
             IntelDrainDecision::Wait => {
@@ -823,7 +849,15 @@ impl App {
         if self.desktop {
             platform::validate_session()?;
             #[cfg(target_os = "macos")]
-            platform::prepare_wallpaper_app()?;
+            {
+                platform::prepare_wallpaper_app()?;
+                platform::macos_power::begin();
+                self.mac_power = platform::macos_power::snapshot();
+                if self.mac_power.economical() {
+                    eprintln!("macOS wallpaper power: 15 FPS runtime FPS cap (battery/Low Power Mode)");
+                }
+                self.mac_power_at = Instant::now();
+            }
             for (m, info) in displays(loop_, &self.cfg.monitors, true)? {
                 let attrs = Window::default_attributes()
                     .with_title("VoidEye Wallpaper")
@@ -846,6 +880,12 @@ impl App {
                 }
                 #[cfg(not(target_os = "macos"))]
                 platform::attach(&window)?;
+                #[cfg(target_os = "macos")]
+                let out = {
+                    let mut out = out;
+                    out.mac_power.update(self.mac_power, platform::macos_power::output(&window), self.cfg.gaming_mode, false);
+                    out
+                };
                 self.outputs.insert(window.id(), out);
             }
             // With a selected monitor temporarily unplugged, keep no desktop windows. The topology timer reattaches it when it returns.
@@ -883,7 +923,7 @@ impl App {
         }
         let mut next = store.config();
         config::validate(&mut next);
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(id)=next.eye_pack.as_deref().filter(|id|crate::shader::linux_packs::is_local(id)) {
             // Validate every device before committing an active local pack. If
             // any rejects it, restore the actual previous pipeline on each output.
@@ -965,10 +1005,9 @@ impl ApplicationHandler for App {
         match ev {
             WindowEvent::Resized(s) => {
                 #[cfg(target_os = "macos")]
-                if self.desktop && !platform::visible_verified(&out.window) {
-                    // This is the intentional hidden 1x1 -> full-frame stage.
-                    // Leave the GPU surface alone until the native guard has
-                    // committed; draw() then syncs the actual drawable size.
+                if self.desktop && (!platform::visible_verified(&out.window) || !out.mac_power.can_render()) {
+                    // Hidden staging or suspended desktop: keep GPU resources
+                    // unchanged until committed/resumed. draw() syncs the size.
                     return;
                 }
                 if let Err(e) = out.resize(s) {
@@ -977,7 +1016,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 #[cfg(target_os = "macos")]
-                if self.desktop && !platform::visible_verified(&out.window) {
+                if self.desktop && (!platform::visible_verified(&out.window) || !out.mac_power.can_render()) {
                     out.info.dpi = (96.0 * out.window.scale_factor()).round() as u32;
                     return;
                 }
@@ -989,6 +1028,14 @@ impl ApplicationHandler for App {
                 out.info.dpi = (96.0 * out.window.scale_factor()).round() as u32;
             }
             WindowEvent::Occluded(b) => {
+                #[cfg(target_os = "macos")]
+                if self.desktop && b != out.occluded {
+                    let now = Instant::now();
+                    out.pointer.reset(now);
+                    out.animation.reset_transient_effects();
+                    out.last_software_black = false;
+                    if !b { self.next = now; }
+                }
                 out.occluded = b;
                 out.last = Instant::now();
             }
@@ -1077,6 +1124,35 @@ impl ApplicationHandler for App {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.desktop && now >= self.mac_power_at {
+            self.mac_power_at = now + Duration::from_millis(250);
+            let old = self.mac_power;
+            self.mac_power = platform::macos_power::snapshot();
+            if old.economical() != self.mac_power.economical() {
+                eprintln!("macOS wallpaper power: {} runtime FPS cap (battery/Low Power Mode)",
+                    if self.mac_power.economical() { "15 FPS" } else { "restored" });
+                self.next = now;
+            }
+            for out in self.outputs.values_mut() {
+                if out.mac_power.update(
+                    self.mac_power,
+                    platform::macos_power::output(&out.window),
+                    self.cfg.gaming_mode,
+                    platform::visible_verified(&out.window),
+                ) {
+                    out.pointer.reset(now);
+                    out.animation.reset_transient_effects();
+                    out.last = now;
+                    out.last_software_black = false;
+                    eprintln!("macOS wallpaper power: {} ({}) frames={} output={}",
+                        if out.mac_power.can_render() { "resumed" } else { "paused" },
+                        out.mac_power.reason().map_or("visible session", |r| r.description()),
+                        out.presented, out.info.id);
+                    if out.mac_power.can_render() { self.next = now; }
+                }
+            }
+        }
         // Software rasterization has a deliberately low FPS cap, but pointer edges
         // must not be sampled only when a GPU frame is due. No raw device events.
         if self.desktop && now >= self.input_at {
@@ -1121,6 +1197,12 @@ impl ApplicationHandler for App {
                     #[cfg(target_os = "linux")]
                     if o.power_paused {
                         platform::audit_paused(&o.window);
+                        return check_attachment(&o.window);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !o.mac_power.can_render() {
+                        // Pausing author drawing does not pause native safety
+                        // proof. An unsafe attachment still withdraws/fails.
                         return check_attachment(&o.window);
                     }
                     if o.zero || o.occluded {
@@ -1181,10 +1263,21 @@ impl ApplicationHandler for App {
             .fold(self.cfg.fps_limit.clamp(1, 240).min(min_refresh), u32::min);
         #[cfg(target_os = "linux")]
         let rate = self.power.as_ref().map_or(rate, |p| p.snapshot().cap_fps(rate));
+        #[cfg(target_os = "macos")]
+        let rate = if self.desktop { self.mac_power.cap_fps(rate) } else { rate };
         if now >= self.next {
             self.next = now + Duration::from_secs_f64(1.0 / rate as f64);
             for out in self.outputs.values() {
                 if out.renderable() {
+                    #[cfg(target_os = "macos")]
+                    if self.desktop {
+                        // Synchronize to the actual preceding present, so a
+                        // strict economy gate does not accidentally halve FPS.
+                        if let Some(due) = out.mac_power.economy_deadline().filter(|&t| t > now) {
+                            self.next = self.next.min(due);
+                            continue;
+                        }
+                    }
                     out.window.request_redraw();
                 }
             }
@@ -1213,6 +1306,10 @@ impl ApplicationHandler for App {
                 .any(|o| o.software.is_some() && o.renderable())
         {
             wake = wake.min(self.input_at);
+        }
+        #[cfg(target_os = "macos")]
+        if self.desktop {
+            wake = wake.min(self.mac_power_at);
         }
         loop_.set_control_flow(ControlFlow::WaitUntil(wake));
     }
@@ -1291,6 +1388,10 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         power: desktop.then(platform::linux_power::SessionPower::new),
         #[cfg(target_os = "linux")]
         power_at: now,
+        #[cfg(target_os = "macos")]
+        mac_power: platform::macos_power::Snapshot::default(),
+        #[cfg(target_os = "macos")]
+        mac_power_at: now,
         duration,
         until: None,
         startup_deadline: duration.map(|_| now + Duration::from_secs(60)),

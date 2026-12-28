@@ -40,16 +40,16 @@ class PackTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_atomic_failure(self):
-        before=(self.folder/"linux.vpack").read_bytes()
+        before=(self.folder/"portable.vpack").read_bytes()
         with mock.patch.object(pack.subprocess,"run",side_effect=pack.subprocess.CalledProcessError(1,"DXC")):
             with self.assertRaises(pack.subprocess.CalledProcessError):
                 pack.prepare(self.folder,self.compiler)
-        self.assertEqual((self.folder/"linux.vpack").read_bytes(),before)
+        self.assertEqual((self.folder/"portable.vpack").read_bytes(),before)
 
     def test_real_dxc_when_requested(self):
         if not DXC:
             self.skipTest("Pass --dxc /absolute/path/to/dxc to verify compiler output.")
-        before=(self.folder/"linux.vpack").read_bytes()
+        before=(self.folder/"portable.vpack").read_bytes()
         self.assertEqual(pack.prepare(self.folder,DXC).read_bytes(),before)
 
 DXC=None

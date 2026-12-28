@@ -1,5 +1,5 @@
-//! Built-ins are immutable. Linux can additionally opt into prepared local packs (no runtime compiler).
-#[cfg(any(target_os = "linux", all(test, windows)))]
+//! Built-ins are immutable. Linux and macOS can opt into prepared local packs (no runtime compiler).
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, windows)))]
 #[path = "linux_packs.rs"]
 pub mod linux_packs;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -9,7 +9,7 @@ pub enum ShaderKey {
     Noctiluca,
     Rubric,
     Vesper,
-    #[cfg(any(target_os = "linux", all(test, windows)))]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(test, windows)))]
     Local(u64),
 }
 
@@ -21,9 +21,9 @@ pub fn for_pack(id: Option<&str>) -> Result<ShaderKey, String> {
         Some(s) if s.eq_ignore_ascii_case("noctiluca") => Ok(ShaderKey::Noctiluca),
         Some(s) if s.eq_ignore_ascii_case("rubric") => Ok(ShaderKey::Rubric),
         Some(s) if s.eq_ignore_ascii_case("vesper") => Ok(ShaderKey::Vesper),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(id) => linux_packs::resolve(id),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Some(_) => Err("Custom HLSL eye pack is not compiled for this port. Select a bundled eye; no external compiler or script was run.".into()),
     }
 }
@@ -65,7 +65,7 @@ pub fn load_builtin(key: ShaderKey) -> Result<ShaderPair, String> {
         ShaderKey::Noctiluca => pair!("noctiluca"),
         ShaderKey::Rubric => pair!("rubric"),
         ShaderKey::Vesper => pair!("vesper"),
-        #[cfg(any(target_os = "linux", all(test, windows)))]
+        #[cfg(any(target_os = "linux", target_os = "macos", all(test, windows)))]
         ShaderKey::Local(rev) => return linux_packs::pair(rev),
     };
     Ok(ShaderPair {

@@ -108,7 +108,7 @@ fn run() -> Result<String, String> {
     designs.push(("Vesper", c));
     // Opt-in QA only, run with a temporary --config-dir containing a prepared pack.
     // Replace the built-in sweep in this test so one pack edit takes three frames, not 33.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Ok(id)=std::env::var("VOIDEYE_QA_LOCAL_PACK"){
         if !crate::shader::linux_packs::is_local(&id){return Err("Expected custom QA pack ID".into());}
         let mut c=Config::default();c.eye_pack=Some(id);designs=vec![("Local pack",c)];

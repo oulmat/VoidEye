@@ -1,4 +1,4 @@
-"""Prepare one trusted VoidEye HLSL eye pack for Linux. Author tool, never run by VoidEye."""
+"""Prepare one trusted VoidEye HLSL eye pack for Linux/macOS. Author tool, never run by VoidEye. Historical script name retained."""
 import argparse
 import json
 import os
@@ -94,11 +94,11 @@ def prepare(folder, compiler):
         with tempfile.NamedTemporaryFile(dir=folder,prefix=".vepack-",delete=False) as tmp:
             name=Path(tmp.name)
             tmp.write(data)
-        os.replace(name,folder/"linux.vpack")
+        os.replace(name,folder/"portable.vpack")
     finally:
         if name is not None:
             name.unlink(missing_ok=True)
-    return folder/"linux.vpack"
+    return folder/"portable.vpack"
 
 
 if __name__ == "__main__":

@@ -94,7 +94,9 @@ class FrameItem : public QQuickItem {
         b[12]=((clickPhase==2 && inside)?1:0) | (fullscreenHere?2:0);if(clickPhase)--clickPhase;
         waiting=true;
         if(peer->write(b,sizeof b)!=sizeof b){closePeer();return;}
-        watchdog.start(20000);
+        // The first Vulkan frame may compile cold on a software adapter.
+        // Once any frame was accepted, an unresponsive peer gets the usual short timeout.
+        watchdog.start(frame.isNull() ? 65000 : 20000);
     }
     void read() {
         if(!peer)return;

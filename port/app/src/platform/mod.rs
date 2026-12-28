@@ -13,6 +13,8 @@ pub(crate) mod linux_power;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod macos_power;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

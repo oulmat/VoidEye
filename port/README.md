@@ -55,12 +55,12 @@ unverified overlay over other apps.
   can also be validated on Windows offscreen. The original executable and
   DirectX shaders are not replaced.
 
-Linux now has opt-in user HLSL packs with prepared SPIR-V, optional tray and
-login startup, and power management. Fullscreen/lock detection depends on the
+Linux and macOS support opt-in user HLSL packs with prepared SPIR-V
+([authoring and sample](docs/LINUX_EYE_PACKS.md)). Linux also has optional tray
+and login startup, and power management. Fullscreen/lock detection depends on the
 compositor/session. See [packs](docs/LINUX_EYE_PACKS.md),
 [tray and login](docs/LINUX_TRAY_AUTOSTART.md), and [power](docs/LINUX_POWER.md).
-The corresponding macOS features remain on the parity roadmap; the existing
-macOS renderer/desktop attachment has not been changed in this Linux pass.
+Native macOS pack rendering must pass the Metal smoke and physical desktop tests; the existing attachment safety policy is unchanged.
 Xfce desktop ownership coexistence, additional compositor support and full
 Wayland parity remain limited or experimental. GPU self-tests do not establish
 native desktop support.

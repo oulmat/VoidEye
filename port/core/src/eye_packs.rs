@@ -141,11 +141,18 @@ impl Packs {
     }
     /// A fixed file name, never a path taken from a manifest. Use exactly the same
     /// containment, no-redirection, regular-file and size checks as the HLSL.
-    #[cfg(any(target_os = "linux", windows))]
-    pub fn prepared_linux_payload(&self, id: &str) -> Result<Vec<u8>, String> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn prepared_portable_payload(&self, id: &str) -> Result<Vec<u8>, String> {
         let root = self.root(false)?;
         let (dir, _) = self.metadata(&root, id)?;
-        read_under(&dir, "linux.vpack", 24 + 3 * 256 * 1024)
+        // New neutral file is authoritative. A broken link, malformed file,
+        // access error or bad payload must not silently select stale Linux data.
+        let name = match fs::symlink_metadata(dir.join("portable.vpack")) {
+            Ok(_) => "portable.vpack",
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "linux.vpack",
+            Err(e) => return Err(format!("portable.vpack: {e}")),
+        };
+        read_under(&dir, name, 24 + 3 * 256 * 1024)
     }
     pub fn material_abi(&self, id: &str) -> Result<u32, String> {
         if Design::from_id(id).is_some() {

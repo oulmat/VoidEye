@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CPU = {"arm64": 0x0100000C, "x86_64": 0x01000007}
 HELPER_PATH = Path("Contents/Helpers/VoidEyeWallpaper.app")
 HELPER_ID = "io.github.oulmat.voideye.wallpaper"
+LOGIN_PATH = Path("Contents/Library/LoginItems/VoidEyeLogin.app")
+LOGIN_ID = "io.github.oulmat.voideye.login"
 
 def minimum_os(path, arch):
     """Reject wrong platforms/architectures, universal binaries, objects and truncated headers."""
@@ -86,6 +88,13 @@ def bundle(binary, dst, arch):
         for notice in ("LICENSE", "THIRD_PARTY_NOTICES.txt", "RUST-LIBRARY-COPYRIGHT.html"):
             shutil.copyfile(ROOT / notice, resources / notice)
         shutil.copyfile(ROOT / "port/THIRD_PARTY_PORT_NOTICES.txt", resources / "THIRD_PARTY_PORT_NOTICES.txt")
+        # Author tools/examples are immutable signed resources, not the live
+        # pack folder. The user copies the sample into Application Support.
+        pack_tools = resources / "pack-tools"
+        pack_tools.mkdir()
+        for source in ("port/tools/prepare_linux_pack.py", "port/docs/LINUX_EYE_PACKS.md"):
+            shutil.copyfile(ROOT / source, pack_tools / Path(source).name)
+        shutil.copytree(ROOT / "port/examples/neon-seam", pack_tools / "neon-seam")
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         # A distinct LaunchServices identity, not a second invocation of the
         # normal foreground app's executable. LSUIElement permits accessory
@@ -100,6 +109,19 @@ def bundle(binary, dst, arch):
                           CFBundleName="VoidEye Wallpaper", CFBundleDisplayName="VoidEye Wallpaper",
                           LSUIElement=True)
         (helper_contents / "Info.plist").write_bytes(plistlib.dumps(agent_info))
+        # The login launcher is a separate LS identity, never the wallpaper
+        # window owner. The shared executable dispatches this bundle before
+        # creating any settings or wallpaper state.
+        login_contents = Path(tmp) / LOGIN_PATH / "Contents"
+        (login_contents / "MacOS").mkdir(parents=True)
+        login_target = login_contents / "MacOS/voideye-port"
+        shutil.copyfile(binary, login_target)
+        login_target.chmod(0o755)
+        shutil.copytree(resources, login_contents / "Resources")
+        login_info = dict(info, CFBundleIdentifier=LOGIN_ID,
+                          CFBundleName="VoidEye Login", CFBundleDisplayName="VoidEye Login",
+                          LSUIElement=True)
+        (login_contents / "Info.plist").write_bytes(plistlib.dumps(login_info))
         dst.mkdir()  # exclusive even if another run races
         contents.rename(dst / "Contents")
     print(f"Prepared bundle layout: {arch}, binary deployment target {floor}", flush=True)
@@ -149,7 +171,8 @@ def verify_app(app, arch, identifier, agent):
     print(f"Bundle seal verified: {identifier}, {arch}, executable {oct(mode)}, SHA256 {sha256(binary)}", flush=True)
 
 def verify_signed_bundle(app, arch):
-    """Verify both identities and their complete resource seals."""
+    """Verify all identities and their complete resource seals."""
+    verify_app(app / LOGIN_PATH, arch, LOGIN_ID, True)
     verify_app(app / HELPER_PATH, arch, HELPER_ID, True)
     verify_app(app, arch, "io.github.oulmat.voideye", False)
     # Compare every file, including the seal, before and after the ZIP round trip.
@@ -197,7 +220,8 @@ def package_signed(binary, dst, arch, archive=None):
         app = stage / dst.name
         bundle(binary, app, arch)
         # Sign nested code explicitly inside-out. Do not use --deep to sign.
-        # Both resource sets must be final before the parent seal is created.
+        # All resource sets must be final before the parent seal is created.
+        tool("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app / LOGIN_PATH)
         tool("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app / HELPER_PATH)
         tool("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app)
         sealed = verify_signed_bundle(app, arch)
@@ -213,9 +237,11 @@ def package_signed(binary, dst, arch, archive=None):
             print("ZIP round trip: PASS (strict signature, all file hashes/modes, Mach-O and executable permission)", flush=True)
             gatekeeper_diagnostic(extracted)
             gatekeeper_diagnostic(extracted / HELPER_PATH)
+            gatekeeper_diagnostic(extracted / LOGIN_PATH)
         else:
             gatekeeper_diagnostic(app)
             gatekeeper_diagnostic(app / HELPER_PATH)
+            gatekeeper_diagnostic(app / LOGIN_PATH)
         dst.mkdir()  # exclusive even if another run races
         (app / "Contents").rename(dst / "Contents")
         if archive is not None:

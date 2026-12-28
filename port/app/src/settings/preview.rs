@@ -105,7 +105,7 @@ impl Preview {
             self.state.renderer.write().free_texture(&t.id);
         }
     }
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn try_local_shader(&mut self,key:crate::shader::ShaderKey)->Result<(),String> {
         if let Some(renderer)=self.engine.as_mut(){renderer.ensure_shader(&self.state.device,key)?;}
         else{self.engine=Some(EyeRenderer::new(&self.state.device,FORMAT,key)?);}

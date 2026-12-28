@@ -55,7 +55,7 @@ fn checked(code: i32) -> Result<(), String> {
 
 // Keep winit's borrowed handle and its Window alive throughout each synchronous FFI call.
 // The bridge checks the main thread and never retains the NSView.
-fn with_view<T>(window: &Window, f: impl FnOnce(*mut c_void) -> T) -> Result<T, String> {
+pub(super) fn with_view<T>(window: &Window, f: impl FnOnce(*mut c_void) -> T) -> Result<T, String> {
     let handle = window
         .window_handle()
         .map_err(|e| format!("AppKit view: {e}"))?;

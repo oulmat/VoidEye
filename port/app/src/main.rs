@@ -17,7 +17,7 @@ struct Options {
     duration: Option<Duration>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { #[cfg(target_os = "linux")] SessionStart, Settings, Preview, Wallpaper, SelfTest, ListMonitors }
+enum Mode { #[cfg(any(target_os = "linux", target_os = "macos"))] SessionStart, Settings, Preview, Wallpaper, SelfTest, ListMonitors }
 
 fn parse() -> Result<Option<Options>, String> {
     let mut args = std::env::args_os().skip(1);
@@ -31,7 +31,7 @@ fn parse() -> Result<Option<Options>, String> {
                 println!("VoidEye portable prototype\n--settings | --preview | --wallpaper | --self-test | --list-monitors\n--config-dir DIRECTORY  --duration-ms N (preview/wallpaper smoke tests)");
                 return Ok(None);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             "--session-start" => {
                 if mode.replace(Mode::SessionStart).is_some() {return Err("Choose only one mode".into());}
             }
@@ -58,8 +58,18 @@ fn parse() -> Result<Option<Options>, String> {
     Ok(Some(Options { mode, dir, duration }))
 }
 fn run() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let current = std::env::current_exe().map_err(|e| e.to_string())?;
+        if macos_helper::is_login_helper(&current) {
+            extern "C" { fn ve_mac_session_launch_controller() -> std::ffi::c_int; }
+            let _ = unsafe { ve_mac_session_launch_controller() };
+            // A Login Item must not relaunch-loop after a failed open.
+            return Ok(());
+        }
+    }
     let Some(o) = parse()? else { return Ok(()); };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     shader::linux_packs::init(o.dir.clone())?;
     #[cfg(target_os = "macos")]
     {
@@ -92,7 +102,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Mode::ListMonitors => wallpaper::list_monitors(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Mode::SessionStart => settings::run_at_login(o.dir),
         Mode::Settings => settings::run(o.dir),
         Mode::Preview => wallpaper::run(o.dir, false, o.duration),

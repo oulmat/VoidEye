@@ -6,10 +6,10 @@ impl Console {
     pub(super) fn local_pack_controls(&mut self, ui: &mut egui::Ui) {
         let ru = self.c.language == Language::Russian;
         ui.separator();
-        ui.collapsing(if ru {"Пользовательские паки (Linux)"} else {"Local shader packs (Linux)"},|ui|{
+        ui.collapsing(if ru {"Пользовательские паки"} else {"Local shader packs"},|ui|{
             ui.monospace(self.dir.join("eyes").display().to_string());
-            ui.small(if ru {"Только доверенные паки: manifest.json, HLSL и подготовленный linux.vpack. Нажми на имя для применения или перезагрузки."}
-                     else {"Trusted packs only: manifest.json, HLSL and prepared linux.vpack. Click a name to apply or reload it."});
+            ui.small(if ru {"Только доверенные паки: manifest.json, HLSL и подготовленный portable.vpack. Нажми на имя для применения или перезагрузки."}
+                     else {"Trusted packs only: manifest.json, HLSL and prepared portable.vpack. Click a name to apply or reload it."});
             if ui.button(if ru {"Обновить список"} else {"Scan packs"}).clicked(){
                 match Packs::new(self.dir.clone()).list() {
                     Ok((rows,skipped))=>{

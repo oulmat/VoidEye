@@ -4,6 +4,7 @@ name: Experimental Linux and macOS port
 run-name: >-
   Portable CI / ${{
     ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && 'linux' ||
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && 'macos' ||
     ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
     ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
     'all'
@@ -19,6 +20,7 @@ on:
         options:
           - all
           - linux
+          - macos
           - macos-arm64
           - macos-intel
   push:
@@ -33,6 +35,7 @@ concurrency:
   group: >-
     portable-${{ github.ref }}-${{
       ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && 'linux' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && 'macos' ||
       ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
       ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
       'all'
@@ -49,6 +52,7 @@ jobs:
         include: >-
           ${{ fromJSON(
             ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","package":"linux-x64"}]' ||
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && '[{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]' ||
             ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && '[{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"}]' ||
             ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && '[{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]' ||
             '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","package":"linux-x64"},{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]'
@@ -82,6 +86,27 @@ jobs:
       - name: Verify authored shader inputs
         id: shader_inputs
         run: python3 port/tools/shaders.py verify
+      - name: macOS menu bar and read-only login capability smoke
+        if: runner.os == 'macOS'
+        run: |
+          xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_session_smoke.m -framework AppKit -framework Foundation -framework ServiceManagement -o "$RUNNER_TEMP/voideye-session-smoke"
+          set +e
+          "$RUNNER_TEMP/voideye-session-smoke"
+          status=$?
+          set -e
+          if [ "$status" = 77 ]; then
+            echo "::warning::macOS menu bar smoke BLOCKED (no usable AppKit status item); manual desktop verification required."
+            echo "macOS menu bar: BLOCKED (not tested)" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" != 0 ]; then
+            exit "$status"
+          else
+            echo "macOS menu bar and read-only Login Item capability: PASS (registration/log in not tested)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: macOS native power API smoke (isolated notifications)
+        if: runner.os == 'macOS'
+        run: |
+          xcrun clang -DVOIDEYE_MAC_POWER_TEST -fobjc-arc -fobjc-exceptions port/tools/macos_power_smoke.m port/app/src/platform/macos_power.m -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -o "$RUNNER_TEMP/voideye-mac-power-smoke"
+          "$RUNNER_TEMP/voideye-mac-power-smoke"
       - name: macOS SDK and independent native host smoke
         id: host_smoke
         if: runner.os == 'macOS'
@@ -150,7 +175,17 @@ jobs:
               exit "$status"
             fi
           else
-            echo "result=passed" >> "$GITHUB_OUTPUT"
+            # The bundled prepared eye exercises the same loader and actual Metal
+            # renderer used by local authors. Do not mark this pass on no-adapter.
+            python3 -B port/tools/test_prepare_linux_pack.py
+            mkdir -p "$RUNNER_TEMP/voideye-pack-test/eyes"
+            cp -R port/examples/neon-seam "$RUNNER_TEMP/voideye-pack-test/eyes/"
+            if VOIDEYE_QA_LOCAL_PACK=neon-seam WGPU_BACKEND=metal "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-pack-test"; then
+              echo "result=passed" >> "$GITHUB_OUTPUT"
+            else
+              echo "result=failed" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
           fi
       - name: Package native candidate (not a published release)
         id: package_native

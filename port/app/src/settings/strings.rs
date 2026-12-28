@@ -28,6 +28,8 @@ labels! {
     WindowsPreview: "Preview only here. Use the native Windows build for live wallpaper.", "Здесь доступен предпросмотр. Для обоев Windows используй нативную сборку.";
     Linux: "X11 desktop mode requires a compatible window manager. Wayland support depends on the compositor.", "Для X11 нужен совместимый оконный менеджер. Поддержка Wayland зависит от композитора.";
     Mac: "Experimental macOS desktop integration.", "Экспериментальная интеграция macOS.";
+    MacPauseCovered: "Extra pause when wallpaper is fully covered", "Доп. пауза, когда обои полностью закрыты";
+    MacPowerHint: "Battery / Low Power Mode: max 15 FPS. Sleep and session hints pause rendering; detection of every game or lock screen is not guaranteed.", "Батарея / энергосбережение: не более 15 FPS. Сон и состояние сеанса приостанавливают рендеринг; распознавание всех игр и экранов блокировки не гарантируется.";
 
     ProfileReplace: "Replace this saved profile?", "Заменить существующий профиль?";
 

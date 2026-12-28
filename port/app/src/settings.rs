@@ -2,9 +2,11 @@
 //! desktop are never touched. The small monitor embeds the actual wallpaper pass.
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+#[cfg(target_os = "macos")]
+mod macos_desktop;
 mod children;
 mod controls;
-#[cfg(target_os="linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_packs;
 mod displays;
 mod preview;
@@ -56,7 +58,7 @@ fn native_options() -> eframe::NativeOptions {
     native
 }
 pub fn run(config_dir: PathBuf) -> Result<(), String> { run_mode(config_dir, false) }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn run_at_login(config_dir: PathBuf) -> Result<(), String> { run_mode(config_dir, true) }
 fn run_mode(config_dir: PathBuf, _at_login: bool) -> Result<(), String> {
     let native = native_options();
@@ -74,6 +76,8 @@ fn run_mode(config_dir: PathBuf, _at_login: bool) -> Result<(), String> {
             );
             #[cfg(target_os = "linux")]
             let console = { let mut c = console; if _at_login { c.session_start(); } c };
+            #[cfg(target_os = "macos")]
+            let console = { let mut c = console; if _at_login { c.mac_session_start(); } c };
             Ok(Box::new(console))
         }),
     )
@@ -125,6 +129,8 @@ const TABS: [(Tab, T); 6] = [
 struct Console {
     #[cfg(target_os = "linux")]
     desktop: linux_desktop::Desktop,
+    #[cfg(target_os = "macos")]
+    desktop_mac: macos_desktop::Desktop,
     dir: PathBuf,
     store: Store,
     c: Config,
@@ -137,7 +143,7 @@ struct Console {
     notice: Option<String>,
     displays: Vec<String>,
     query: Option<displays::Query>,
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_packs: Vec<voideye_core::contracts::EyePackInfo>,
     reset: bool,
     profile: String,
@@ -162,6 +168,8 @@ impl Console {
             preview: state.map(Preview::new),
             #[cfg(target_os = "linux")]
             desktop: linux_desktop::Desktop::new(),
+            #[cfg(target_os = "macos")]
+            desktop_mac: macos_desktop::Desktop::new(),
             wall: Process::default(),
             external: Process::default(),
             pending: None,
@@ -169,7 +177,7 @@ impl Console {
             notice,
             displays: Vec::new(),
             query: None,
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_packs: Vec::new(),
             reset: false,
             profile: String::new(),
@@ -298,7 +306,7 @@ impl Console {
                         ui.end_row();
                     });
                 ui.separator();
-                #[cfg(target_os="linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.local_pack_controls(ui);
                 ui.label(tr(T::HintResetLook));
                 let reset = if self.reset {
@@ -376,7 +384,7 @@ impl Console {
                 self.store.remember(&self.c);
                 match self.store.load_preset(self.profile.trim(), &self.c) {
                     Ok(c) => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if let Some(id) = c.eye_pack.as_deref().filter(|id| crate::shader::linux_packs::is_local(id)) {
                             let validation = self.preview.as_mut().ok_or_else(|| tr(T::PreviewUnavailable).to_owned())
                                 .and_then(|p| crate::shader::linux_packs::checked(id, |k| p.try_local_shader(k)).map(|_| ()));
@@ -399,6 +407,11 @@ impl Console {
         ui.heading(tr(T::SectionPerformance));
         #[cfg(target_os = "linux")]
         ui.checkbox(&mut self.c.gaming_mode, tr(T::PauseBehindGames));
+        #[cfg(target_os = "macos")]
+        {
+            ui.checkbox(&mut self.c.gaming_mode, L::MacPauseCovered.t());
+            ui.label(L::MacPowerHint.t());
+        }
         ui.add(egui::Slider::new(&mut self.c.fps_limit, 1..=240).text(tr(T::FpsLimit)));
         ui.add(egui::Slider::new(&mut self.c.quality, 0.25..=1.0).text(tr(T::RenderQuality)));
         ui.separator();
@@ -451,10 +464,12 @@ impl Console {
         } else {
             L::WindowsPreview.t()
         });
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         ui.label(L::Limited.t());
         #[cfg(target_os = "linux")]
         self.linux_session_panel(ui);
+        #[cfg(target_os = "macos")]
+        self.mac_session_panel(ui);
         ui.label(L::StopHint.t());
     }
     fn monitor(&mut self, ui: &mut egui::Ui) {
@@ -502,6 +517,8 @@ impl eframe::App for Console {
                 self.notice = Some(e);
             }
         }
+        #[cfg(target_os = "macos")]
+        self.mac_tick(ctx);
         if self.wall.running() || self.external.running() {
             ctx.request_repaint_after(Duration::from_millis(400));
         }

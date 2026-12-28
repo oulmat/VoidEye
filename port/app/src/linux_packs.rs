@@ -72,7 +72,7 @@ fn checked_in(
         return Err("Invalid or reserved local pack ID".into());
     }
     let (src, abi) = p.source_with_abi(id)?;
-    let blob=p.prepared_linux_payload(id).map_err(|e|format!("Missing or invalid prepared pack {id}/linux.vpack: {e}. Prepare it with prepare_linux_pack.py."))?;
+    let blob = p.prepared_portable_payload(id).map_err(|e|format!("Missing or invalid prepared pack {id}/portable.vpack: {e}. Prepare it with prepare_linux_pack.py (legacy filename)."))?;
     let pair = decode(&blob, &src, abi)?;
     let (rev, added) = {
         let mut r = reg();
@@ -256,13 +256,30 @@ mod tests {
         std::fs::write(d.join("eye.hlsl"), hlsl).unwrap();
         std::fs::write(
             d.join("linux.vpack"),
-            include_bytes!("../../examples/neon-seam/linux.vpack"),
+            include_bytes!("../../examples/neon-seam/portable.vpack"),
         )
         .unwrap();
         assert_eq!(packs.list().unwrap().0.len(), 1);
         let id = "neon-seam-test";
         let key = checked_in(&packs, id, |_| Ok(())).unwrap();
         assert_eq!(resolve(id).unwrap(), key);
+        // Legacy filename stays usable. An authoritative neutral file,
+        // however, must never be silently replaced by the legacy contents.
+        let neutral = d.join("portable.vpack");
+        std::fs::write(&neutral, b"broken neutral file").unwrap();
+        assert!(checked_in(&packs, id, |_| panic!("malformed neutral pack reached GPU")).is_err());
+        assert_eq!(resolve(id).unwrap(), key);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&neutral).unwrap();
+            std::os::unix::fs::symlink(d.join("missing.spv"), &neutral).unwrap();
+            assert!(checked_in(&packs, id, |_| panic!("symlink reached GPU")).is_err());
+            std::fs::remove_file(&neutral).unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::remove_file(&neutral).unwrap();
+        let same = checked_in(&packs, id, |_| Ok(())).unwrap();
+        assert_eq!(same, key);
         std::fs::write(d.join("eye.hlsl"), "// changed").unwrap();
         assert!(checked_in(&packs, id, |_| panic!("stale pack must not reach GPU")).is_err());
         let sample = blob(b"// changed", VS, PS, 2);
@@ -271,13 +288,13 @@ mod tests {
             br#"{"version":1,"name":"ABI 2","shader":"eye.hlsl","material_abi":2}"#,
         )
         .unwrap();
-        std::fs::write(d.join("linux.vpack"), sample).unwrap();
+        std::fs::write(&neutral, sample).unwrap();
         assert!(checked_in(&packs, id, |_| Err("GPU rejected test candidate".into())).is_err());
         assert_eq!(resolve(id).unwrap(), key);
         let next = checked_in(&packs, id, |_| Ok(())).unwrap();
         assert_ne!(key, next);
         assert_eq!(resolve(id).unwrap(), next);
-        for f in ["eye.hlsl", "manifest.json", "linux.vpack"] {
+        for f in ["eye.hlsl", "manifest.json", "linux.vpack", "portable.vpack"] {
             std::fs::remove_file(d.join(f)).unwrap();
         }
         std::fs::remove_dir(&d).unwrap();
