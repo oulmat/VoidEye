@@ -187,6 +187,8 @@ fn configure(
     device: &wgpu::Device,
     sc: &wgpu::SurfaceConfiguration,
     health: &DeviceHealth,
+    _window: &Window,
+    _backend: wgpu::Backend,
 ) -> Result<(), String> {
     health.check()?;
     check_extent(
@@ -205,12 +207,23 @@ fn configure(
             sc.width, sc.height
         ));
     }
-    health.check()
+    health.check()?;
+    // wgpu-hal 24 disables CAMetalLayer's finite nextDrawable timeout on
+    // every configure. Restore Apple's documented one-second timeout on
+    // our existing Metal layer; a hidden staging view may not expose it yet.
+    #[cfg(target_os = "macos")]
+    if _backend == wgpu::Backend::Metal {
+        if !platform::enable_drawable_timeout(_window)? {
+            eprintln!("macOS Metal layer unavailable during configuration; will verify before drawable acquisition");
+        }
+    }
+    Ok(())
 }
 
 struct Output {
     // Surface drops before window. Arc also keeps the raw handles alive.
     surface: wgpu::Surface<'static>,
+    backend: wgpu::Backend,
     health: DeviceHealth,
     topology: Topology,
     retries: u8,
@@ -289,6 +302,7 @@ impl Output {
         ))
         .map_err(|e| format!("GPU device: {e}"))?;
         let health = DeviceHealth::install(&device);
+        let backend = adapter.get_info().backend;
         let caps = surface.get_capabilities(&adapter);
         let views = adapter
             .get_downlevel_capabilities()
@@ -318,7 +332,7 @@ impl Output {
         };
         let zero = s.width == 0 || s.height == 0;
         if !zero {
-            configure(&surface, &device, &sc, &health)?;
+            configure(&surface, &device, &sc, &health, &window, backend)?;
         }
         let topology = topology(&info);
         info.width = sc.width;
@@ -336,6 +350,7 @@ impl Output {
         let now = Instant::now();
         Ok(Self {
             surface,
+            backend,
             health,
             topology,
             retries: 0,
@@ -376,7 +391,14 @@ impl Output {
         }
         self.sc.width = size.width;
         self.sc.height = size.height;
-        configure(&self.surface, &self.device, &self.sc, &self.health)?;
+        configure(
+            &self.surface,
+            &self.device,
+            &self.sc,
+            &self.health,
+            &self.window,
+            self.backend,
+        )?;
         self.info.width = size.width;
         self.info.height = size.height;
         self.retries = 0;
@@ -463,6 +485,14 @@ impl Output {
             return Ok(());
         }
         let look = animation::look_for(cfg, 2, Some(&self.animation));
+        // Layer backing can be installed/replaced during AppKit staging or a
+        // resize. Verify the exact owned layer before any potentially blocking
+        // nextDrawable call, not just at initial construction.
+        #[cfg(target_os = "macos")]
+        if self.backend == wgpu::Backend::Metal && !platform::enable_drawable_timeout(&self.window)?
+        {
+            return Err("Visible Metal surface has no independently identified drawable layer; stopped before potentially unbounded acquisition.".into());
+        }
         let target = match self.surface.get_current_texture() {
             Ok(t) => t,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -471,12 +501,20 @@ impl Output {
                 }
                 self.retries += 1;
                 self.last_software_black = false;
-                configure(&self.surface, &self.device, &self.sc, &self.health)?;
-                self.retry_after = Some(now + Duration::from_millis(100u64 << self.retries));
+                configure(
+                    &self.surface,
+                    &self.device,
+                    &self.sc,
+                    &self.health,
+                    &self.window,
+                    self.backend,
+                )?;
+                self.retry_after =
+                    Some(Instant::now() + Duration::from_millis(100u64 << self.retries));
                 return Ok(());
             }
             Err(wgpu::SurfaceError::Timeout) => {
-                self.retry_after = Some(now + Duration::from_millis(100));
+                self.retry_after = Some(Instant::now() + Duration::from_millis(100));
                 return Ok(());
             }
             Err(e) => return Err(format!("Surface acquisition: {e}")),
@@ -568,10 +606,29 @@ struct App {
     presented: u64,
     error: Option<String>,
     control_closed: Arc<AtomicBool>,
+    lease_exit_reported: bool,
     #[cfg(target_os = "macos")]
     all_ready_reported: bool,
 }
 impl App {
+    fn stop_from_lease(&mut self, loop_: &ActiveEventLoop) -> bool {
+        if !self.control_closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.lease_exit_reported {
+            self.lease_exit_reported = true;
+            eprintln!("VoidEye lease: main loop accepted stop");
+            #[cfg(target_os = "macos")]
+            if self.desktop {
+                for out in self.outputs.values() {
+                    platform::stop_wallpaper(&out.window);
+                }
+            }
+        }
+        loop_.exit();
+        true
+    }
+
     fn fail(&mut self, loop_: &ActiveEventLoop, message: String) {
         for out in self.outputs.values() {
             out.window.set_visible(false);
@@ -687,11 +744,17 @@ fn stamp(dir: &std::path::Path) -> Option<(SystemTime, u64)> {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, loop_: &ActiveEventLoop) {
+        if self.stop_from_lease(loop_) {
+            return;
+        }
         if let Err(e) = self.create(loop_) {
             self.fail(loop_, e);
         }
     }
     fn window_event(&mut self, loop_: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
+        if self.stop_from_lease(loop_) {
+            return;
+        }
         if matches!(ev, WindowEvent::CloseRequested) {
             loop_.exit();
             return;
@@ -776,9 +839,15 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+    fn user_event(&mut self, loop_: &ActiveEventLoop, _: ()) {
+        self.stop_from_lease(loop_);
+    }
     fn about_to_wait(&mut self, loop_: &ActiveEventLoop) {
         let now = Instant::now();
-        if self.control_closed.load(Ordering::Acquire) || self.until.is_some_and(|t| now >= t) {
+        if self.stop_from_lease(loop_) {
+            return;
+        }
+        if self.until.is_some_and(|t| now >= t) {
             loop_.exit();
             return;
         }
@@ -958,6 +1027,7 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
     let control_closed = Arc::new(AtomicBool::new(false));
     if std::env::var("VOIDEYE_CONTROL_PIPE").as_deref() == Ok("1") {
         let flag = control_closed.clone();
+        let proxy = event_loop.create_proxy();
         std::thread::Builder::new()
             .name("wallpaper-control".into())
             .spawn(move || {
@@ -965,11 +1035,17 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
                 let mut b = [0u8; 32];
                 loop {
                     match std::io::Read::read(&mut input, &mut b) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                         Ok(_) => {}
                     }
                 }
                 flag.store(true, Ordering::Release);
+                eprintln!("VoidEye lease: controller pipe closed");
+                // Wake Winit even while an occluded output is sleeping.
+                // The atomic still covers a closed or already-exiting loop.
+                let _ = proxy.send_event(());
             })
             .map_err(|e| format!("Control monitor: {e}"))?;
     }
@@ -990,10 +1066,17 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         presented: 0,
         error: None,
         control_closed,
+        lease_exit_reported: false,
         #[cfg(target_os = "macos")]
         all_ready_reported: false,
     };
-    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    let result = event_loop.run_app(&mut app);
+    if app.control_closed.load(Ordering::Acquire) {
+        eprintln!("VoidEye lease: event loop returned");
+        app.outputs.clear();
+        eprintln!("VoidEye lease: output teardown completed");
+    }
+    result.map_err(|e| e.to_string())?;
     if let Some(e) = app.error {
         Err(e)
     } else if duration.is_some() {

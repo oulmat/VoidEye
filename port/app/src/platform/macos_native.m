@@ -564,6 +564,24 @@ void ve_mac_failure_text(void *handle, char *out, size_t capacity) {
     }
 }
 
+void ve_mac_stop_wallpaper(void *handle) {
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        @try {
+            NSWindow *w=((__bridge NSView *)handle).window;
+            // Only our own attached wallpaper windows, never settings,
+            // Finder or another application's window.
+            if (!w || !objc_getAssociatedObject(w,&veDisplayKey)) return;
+            w.contentView.hidden=YES;
+            w.alphaValue=0;
+            [w orderOut:nil];
+        } @catch (NSException *exception) {
+            fprintf(stderr,"macOS wallpaper lease: native order-out exception: %s\n",
+                exception.name.UTF8String ?: "unknown");
+        }
+    }
+}
+
 // 1/2 = transparent/pending commit; 3 = independent safe visible commit;
 // -1 observed failure; -2 absent independent evidence; 0 not staged.
 int ve_mac_reveal_state(void *handle) {

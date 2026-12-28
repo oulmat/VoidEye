@@ -21,6 +21,11 @@ PRESENT="macOS wallpaper runtime: first verified GPU frame submitted"
 SETTINGS="macOS settings runtime: first UI update"
 AGENT=("macOS wallpaper runtime: launch bundle=io.github.oulmat.voideye.wallpaper, "
        "LaunchServices=io.github.oulmat.voideye.wallpaper, accessory/no-activation")
+LEASE_EOF="VoidEye lease: controller pipe closed"
+LEASE_STOP="VoidEye lease: main loop accepted stop"
+LEASE_LOOP="VoidEye lease: event loop returned"
+LEASE_DROP="VoidEye lease: output teardown completed"
+LEASE_MARKERS=(LEASE_EOF,LEASE_STOP,LEASE_LOOP,LEASE_DROP)
 
 class Owned:
     def __init__(self, binary, mode, cfg, lease=False):
@@ -29,7 +34,9 @@ class Owned:
         args=[str(binary),mode,"--config-dir",str(cfg)]
         if lease:
             env["VOIDEYE_CONTROL_PIPE"]="1"
-            args.extend(["--duration-ms","15000"])
+            # Match the real settings Start command exactly. Lease-only
+            # shutdown has its own strict timeout and is not a timed-render
+            # smoke: it may be valid with an occluded desktop and no frame.
         self.proc=subprocess.Popen(args,stdin=subprocess.PIPE if lease else subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,env=env,text=True,errors="replace")
         self.tail=deque(maxlen=80)
@@ -40,7 +47,7 @@ class Owned:
     def _read(self):
         for line in self.proc.stderr:
             self.tail.append(line.rstrip()[:1000])
-            for marker in (COMMIT,READY,PRESENT,SETTINGS,AGENT):
+            for marker in (COMMIT,READY,PRESENT,SETTINGS,AGENT,*LEASE_MARKERS):
                 if marker in line:
                     self.markers.add(marker)
 
@@ -62,10 +69,21 @@ class Owned:
         if self.proc.stdin is None:
             raise RuntimeError("no owned stdin lease")
         self.proc.stdin.close()
-        if self.proc.wait(timeout=5)!=0:
+        try:
+            status=self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired as err:
+            # Preserve the last native events BEFORE cleanup terminates the
+            # hung test process; do not report a forced exit as a lease PASS.
+            observed=", ".join(marker for marker in LEASE_MARKERS if marker in self.markers)
+            raise RuntimeError("private lease was closed but the child did not exit within 5s; "
+                f"observed lease stages: {observed or 'none'}\n" + "\n".join(list(self.tail))) from err
+        if status!=0:
             self.thread.join(1)
             raise RuntimeError("wallpaper exited unsuccessfully after closing its private lease\n"+"\n".join(self.tail))
         self.thread.join(1)
+        missing=[marker for marker in LEASE_MARKERS if marker not in self.markers]
+        if missing:
+            raise RuntimeError("child exited without observed private lease teardown: "+", ".join(missing)+"\n"+"\n".join(list(self.tail)))
 
     def cleanup(self):
         if self.proc.stdin and not self.proc.stdin.closed:

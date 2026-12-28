@@ -25,6 +25,8 @@ extern "C" {
     fn ve_mac_show(view: *mut c_void) -> i32;
     fn ve_mac_reveal_state(view: *mut c_void) -> i32;
     fn ve_mac_failure_text(view: *mut c_void, out: *mut u8, capacity: usize);
+    fn ve_mac_enable_drawable_timeout(view: *mut c_void) -> i32;
+    fn ve_mac_stop_wallpaper(view: *mut c_void);
     fn ve_mac_healthy(view: *mut c_void) -> i32;
     fn ve_mac_poll(view: *mut c_void, out: *mut NativeSample);
 }
@@ -70,6 +72,27 @@ pub fn validate_session() -> Result<(), String> {
 
 pub fn prepare_wallpaper_app() -> Result<(), String> {
     checked(unsafe { ve_mac_prepare_wallpaper_app() })
+}
+
+/// WGPU Metal configure turns this off. Restore the documented bounded
+/// drawable wait on its own CAMetalLayer before acquiring any frame.
+/// Missing layer can occur during hidden setup; ambiguity/errors are fatal.
+pub fn enable_drawable_timeout(window: &Window) -> Result<bool, String> {
+    let code = with_view(window, |view| unsafe { ve_mac_enable_drawable_timeout(view) })?;
+    match code {
+        0 => Ok(true),
+        3 => Ok(false),
+        2 => Err("CAMetalLayer timeout setup must run on the AppKit main thread".into()),
+        4 => Err("CAMetalLayer bounded nextDrawable timeout is unsupported or could not be enabled".into()),
+        5 => Err("AppKit exception while enabling CAMetalLayer drawable timeout".into()),
+        6 => Err("Ambiguous CAMetalLayer hierarchy; refusing to modify an unverified layer".into()),
+        _ => Err("Could not verify CAMetalLayer drawable timeout".into()),
+    }
+}
+
+/// Stop the app's own wallpaper only, without invoking key-order/activation.
+pub fn stop_wallpaper(window: &Window) {
+    let _ = with_view(window, |view| unsafe { ve_mac_stop_wallpaper(view) });
 }
 
 pub fn attributes(attrs: WindowAttributes) -> WindowAttributes {
