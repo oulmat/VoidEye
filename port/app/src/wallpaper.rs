@@ -426,6 +426,25 @@ impl Output {
                 return Ok(());
             }
         }
+        // Intel Metal can queue several slow frames on the hosted GPU. Do
+        // not let more authored draws accumulate. This is nonblocking and
+        // leaves real Apple Silicon rendering unchanged.
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if desktop
+            && self.backend == wgpu::Backend::Metal
+            && !self.device.poll(wgpu::Maintain::Poll).is_queue_empty()
+        {
+            let input = platform::poll(&self.window, &self.info);
+            check_attachment(&self.window)?;
+            self.pointer.sample(
+                now,
+                input.pointer,
+                input.left_down,
+                input.suppress_click,
+                cfg,
+            );
+            return Ok(());
+        }
         let dt = now
             .saturating_duration_since(self.last)
             .as_secs_f32()
@@ -589,6 +608,55 @@ impl Output {
     }
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
+const INTEL_DRAIN_BUDGET: Duration = Duration::from_millis(650);
+#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IntelDrainDecision {
+    Ready,
+    Wait,
+    Failed,
+}
+#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
+fn intel_drain_decision(pending: usize, elapsed: Duration) -> IntelDrainDecision {
+    if pending == 0 {
+        IntelDrainDecision::Ready
+    } else if elapsed < INTEL_DRAIN_BUDGET {
+        IntelDrainDecision::Wait
+    } else {
+        IntelDrainDecision::Failed
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+struct IntelLeaseDrain {
+    began: Instant,
+    completed: Arc<AtomicBool>,
+}
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+impl IntelLeaseDrain {
+    fn start() -> Result<Self, String> {
+        let began = Instant::now();
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = completed.clone();
+        std::thread::Builder::new()
+            .name("intel-metal-stop-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                if !flag.load(Ordering::Acquire) {
+                    // This is the dedicated leased wallpaper child, not the
+                    // settings app or another process. A stalled driver must
+                    // not leave it alive. Failure is explicit: no success
+                    // marker and no attempt to free in-flight GPU resources.
+                    eprintln!("VoidEye lease: Intel Metal stop watchdog expired; terminating only this wallpaper process with failure");
+                    std::process::exit(1);
+                }
+            })
+            .map_err(|e| format!("Could not start Intel Metal stop watchdog: {e}"))?;
+        Ok(Self { began, completed })
+    }
+}
+
 struct App {
     instance: wgpu::Instance,
     outputs: HashMap<WindowId, Output>,
@@ -607,6 +675,12 @@ struct App {
     error: Option<String>,
     control_closed: Arc<AtomicBool>,
     lease_exit_reported: bool,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_drain: Option<IntelLeaseDrain>,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_abandon_teardown: bool,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    intel_outputs_released: bool,
     #[cfg(target_os = "macos")]
     all_ready_reported: bool,
 }
@@ -615,18 +689,106 @@ impl App {
         if !self.control_closed.load(Ordering::Acquire) {
             return false;
         }
-        if !self.lease_exit_reported {
+        let first = !self.lease_exit_reported;
+        if first {
             self.lease_exit_reported = true;
             eprintln!("VoidEye lease: main loop accepted stop");
-            #[cfg(target_os = "macos")]
-            if self.desktop {
-                for out in self.outputs.values() {
-                    platform::stop_wallpaper(&out.window);
-                }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if self.desktop
+            && (self.intel_drain.is_some()
+                || self.intel_abandon_teardown
+                || self
+                    .outputs
+                    .values()
+                    .any(|o| o.backend == wgpu::Backend::Metal))
+        {
+            return self.stop_intel_metal(loop_);
+        }
+        #[cfg(target_os = "macos")]
+        if first && self.desktop {
+            for out in self.outputs.values() {
+                platform::stop_wallpaper(&out.window);
             }
         }
         loop_.exit();
         true
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    fn fail_intel_drain(&mut self, loop_: &ActiveEventLoop, why: String) -> bool {
+        for out in self.outputs.values() {
+            platform::stop_wallpaper(&out.window);
+        }
+        // Rust's wgpu destructor waits on the last submission, then panics
+        // rather than destroy GPU resources still in use. Keep the owned
+        // GPU resources alive until this child exits unsuccessfully.
+        self.intel_abandon_teardown = true;
+        eprintln!("VoidEye lease: {why}; clean GPU teardown not verified");
+        self.error = Some(why);
+        loop_.exit();
+        true
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    fn stop_intel_metal(&mut self, loop_: &ActiveEventLoop) -> bool {
+        if self.intel_abandon_teardown || self.intel_outputs_released {
+            loop_.exit();
+            return true;
+        }
+        if self.intel_drain.is_none() {
+            match IntelLeaseDrain::start() {
+                Ok(drain) => {
+                    self.intel_drain = Some(drain);
+                    eprintln!("VoidEye lease: Intel Metal queue drain started (no new rendering)");
+                }
+                Err(reason) => return self.fail_intel_drain(loop_, reason),
+            }
+        }
+        // Stay in the AppKit run loop while the WindowServer can still retire
+        // the in-flight drawable. Never submit more frames; only poll fences.
+        // If a committed desktop layer becomes unsafe in the meantime, close
+        // it immediately instead of waiting for the GPU.
+        let safe = self
+            .outputs
+            .values()
+            .filter(|o| platform::visible_verified(&o.window))
+            .try_for_each(|o| check_attachment(&o.window));
+        if let Err(reason) = safe {
+            return self.fail_intel_drain(loop_, reason);
+        }
+
+        let pending = self
+            .outputs
+            .values()
+            .filter(|o| o.backend == wgpu::Backend::Metal)
+            .filter(|o| !o.device.poll(wgpu::Maintain::Poll).is_queue_empty())
+            .count();
+        let elapsed = self.intel_drain.as_ref().unwrap().began.elapsed();
+        match intel_drain_decision(pending, elapsed) {
+            IntelDrainDecision::Wait => {
+                loop_.set_control_flow(ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(12)));
+                true
+            }
+            IntelDrainDecision::Failed => self.fail_intel_drain(
+                loop_,
+                format!("{pending} Intel Metal output(s) still have in-flight GPU submissions after {}ms", elapsed.as_millis()),
+            ),
+            IntelDrainDecision::Ready => {
+                eprintln!("VoidEye lease: Intel Metal rendering queue drained in {}ms", elapsed.as_millis());
+                for out in self.outputs.values() {
+                    platform::stop_wallpaper(&out.window);
+                }
+                // Drop Surface/Queue/Window on the main AppKit event loop.
+                // This is real RAII cleanup, not a bypassed destructor.
+                eprintln!("VoidEye lease: Intel Metal output resource release started");
+                self.outputs.clear();
+                self.intel_outputs_released = true;
+                eprintln!("VoidEye lease: Intel Metal output resources released on active AppKit loop");
+                loop_.exit();
+                true
+            }
+        }
     }
 
     fn fail(&mut self, loop_: &ActiveEventLoop, message: String) {
@@ -1067,14 +1229,32 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         error: None,
         control_closed,
         lease_exit_reported: false,
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        intel_drain: None,
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        intel_abandon_teardown: false,
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        intel_outputs_released: false,
         #[cfg(target_os = "macos")]
         all_ready_reported: false,
     };
     let result = event_loop.run_app(&mut app);
     if app.control_closed.load(Ordering::Acquire) {
         eprintln!("VoidEye lease: event loop returned");
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if app.intel_abandon_teardown {
+            // Native owned windows have been withdrawn. Never invoke wgpu
+            // destructors on an undrained submission. This is explicitly an
+            // unsuccessful exit and cannot satisfy the lease smoke.
+            eprintln!("VoidEye lease: Intel Metal drain failed; exiting owned child with failure");
+            std::process::exit(1);
+        }
         app.outputs.clear();
         eprintln!("VoidEye lease: output teardown completed");
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if let Some(drain) = &app.intel_drain {
+            drain.completed.store(true, Ordering::Release);
+        }
     }
     result.map_err(|e| e.to_string())?;
     if let Some(e) = app.error {
@@ -1132,6 +1312,25 @@ pub fn list_monitors() -> Result<(), String> {
 #[cfg(test)]
 mod gpu_surfaces {
     use super::*;
+    #[test]
+    fn intel_drain_never_claims_pending_work_complete() {
+        assert_eq!(
+            intel_drain_decision(0, Duration::ZERO),
+            IntelDrainDecision::Ready
+        );
+        assert_eq!(
+            intel_drain_decision(1, INTEL_DRAIN_BUDGET - Duration::from_millis(1)),
+            IntelDrainDecision::Wait
+        );
+        assert_eq!(
+            intel_drain_decision(1, INTEL_DRAIN_BUDGET),
+            IntelDrainDecision::Failed
+        );
+        assert_eq!(
+            intel_drain_decision(0, INTEL_DRAIN_BUDGET),
+            IntelDrainDecision::Ready
+        );
+    }
     #[test]
     fn hdr_does_not_shadow_a_usable_sdr_format() {
         use wgpu::TextureFormat::*;
