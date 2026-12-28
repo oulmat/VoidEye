@@ -2,6 +2,8 @@
 //! desktop are never touched. The small monitor embeds the actual wallpaper pass.
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+#[cfg(any(target_os = "linux", test))]
+mod gnome_setup;
 #[cfg(target_os = "macos")]
 mod macos_desktop;
 mod children;
@@ -129,6 +131,10 @@ const TABS: [(Tab, T); 6] = [
 struct Console {
     #[cfg(target_os = "linux")]
     desktop: linux_desktop::Desktop,
+    #[cfg(target_os = "linux")]
+    gnome_offer: bool,
+    #[cfg(target_os = "linux")]
+    gnome_job: Option<std::sync::mpsc::Receiver<Result<gnome_setup::Outcome,String>>>,
     #[cfg(target_os = "macos")]
     desktop_mac: macos_desktop::Desktop,
     dir: PathBuf,
@@ -168,6 +174,10 @@ impl Console {
             preview: state.map(Preview::new),
             #[cfg(target_os = "linux")]
             desktop: linux_desktop::Desktop::new(),
+            #[cfg(target_os = "linux")]
+            gnome_offer: false,
+            #[cfg(target_os = "linux")]
+            gnome_job: None,
             #[cfg(target_os = "macos")]
             desktop_mac: macos_desktop::Desktop::new(),
             wall: Process::default(),
@@ -204,6 +214,55 @@ impl Console {
         self.c = self.store.switch(&self.c, p, id.map(str::to_owned));
         self.reset = false;
     }
+    fn start_wallpaper(&mut self) {
+        #[cfg(target_os = "linux")]
+        if crate::gnome::is_gnome_wayland() {
+            match crate::gnome::bridge_available() {
+                Ok(false) => { self.gnome_offer = true; return; }
+                Err(e) => { self.notice = Some(e); return; }
+                Ok(true) => {}
+            }
+        }
+        if self.persist() {
+            if let Err(e) = self.wall.start("--wallpaper", &self.dir) { self.notice = Some(e); }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn gnome_setup_panel(&mut self, ui: &mut egui::Ui) {
+        use std::sync::mpsc::TryRecvError;
+        let ru = i18n::is_russian();
+        let result = self.gnome_job.as_ref().map(|job| job.try_recv());
+        match result {
+            Some(Ok(result)) => {
+                self.gnome_job = None;
+                self.gnome_offer = false;
+                match result {
+                    Ok(gnome_setup::Outcome::Ready) => { self.notice = None; self.start_wallpaper(); }
+                    Ok(gnome_setup::Outcome::Relogin) => self.notice = Some(if ru {"Расширение установлено. Сохраните работу, выйдите из сеанса GNOME и войдите снова. Затем нажмите «Запустить обои»."} else {"Bridge installed. Save your work, log out of GNOME and log back in. Then press Start Wallpaper."}.into()),
+                    Err(e) => self.notice = Some(e),
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => { self.gnome_job = None; self.notice = Some("GNOME bridge setup was interrupted.".into()); }
+            Some(Err(TryRecvError::Empty)) => { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+            None => {}
+        }
+        if !self.gnome_offer { return; }
+        ui.separator();
+        ui.label(if ru {"Для обоев GNOME требуется локальное расширение VoidEye Desktop Bridge. Установить/включить его для текущего пользователя? Без sudo, без загрузок. После установки может потребоваться повторный вход."} else {"GNOME wallpaper requires the bundled VoidEye Desktop Bridge. Install/enable it for this user? No sudo or downloads. A new login may be required."});
+        ui.horizontal_wrapped(|ui| {
+            if self.gnome_job.is_some() {
+                ui.spinner(); ui.label(if ru {"Настройка расширения…"} else {"Setting up bridge…"});
+            } else {
+                if ui.button(if ru {"Установить / включить"} else {"Install / enable"}).clicked() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || { let _ = tx.send(gnome_setup::setup()); ctx.request_repaint(); });
+                    self.gnome_job = Some(rx);
+                }
+                if ui.button(tr(T::ButtonCancel)).clicked() { self.gnome_offer = false; }
+            }
+        });
+    }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("VOID / EYE").color(ACCENT).size(20.).strong());
@@ -237,10 +296,8 @@ impl Console {
                     if let Err(e) = self.wall.stop() {
                         self.notice = Some(e.to_string());
                     }
-                } else if self.persist() {
-                    if let Err(e) = self.wall.start("--wallpaper", &self.dir) {
-                        self.notice = Some(e);
-                    }
+                } else {
+                    self.start_wallpaper();
                 }
             }
             let on = self.external.running();
@@ -263,6 +320,8 @@ impl Console {
                 }
             }
         });
+        #[cfg(target_os = "linux")]
+        self.gnome_setup_panel(ui);
     }
     fn editor(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {

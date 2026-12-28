@@ -31,6 +31,21 @@ pub fn is_gnome_wayland() -> bool {
             .split(':')
             .any(|s| s.eq_ignore_ascii_case("GNOME"))
 }
+// Inspect only; do not connect or disturb an existing renderer/extension client.
+pub(crate) fn bridge_available() -> Result<bool, String> {
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or("Missing XDG_RUNTIME_DIR")?);
+    let meta = fs::symlink_metadata(&runtime).map_err(|e| e.to_string())?;
+    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
+    if !runtime.is_absolute() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err("Unsafe XDG_RUNTIME_DIR; GNOME wallpaper not started.".into());
+    }
+    match fs::symlink_metadata(runtime.join("voideye-gnome-v1.sock")) {
+        Ok(m) if m.file_type().is_socket() && m.uid() == uid => Ok(true),
+        Ok(_) => Err("Desktop bridge path is not a user-owned socket".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
 fn connect(plasma: bool) -> Result<UnixStream, String> {
     let runtime =
         PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or("Missing XDG_RUNTIME_DIR")?);

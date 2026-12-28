@@ -2,7 +2,11 @@
 
 The extension paints **the application’s actual animated eye**, not a substitute animation. It adds just one non-reactive actor to GNOME’s existing background group, underneath desktop-icon windows and normal applications. It never replaces GNOME Shell, its wallpaper preference, or a desktop-icons extension.
 
-## Enable it (no sudo)
+## First start (no sudo)
+
+In the packaged Linux build, press **Start Wallpaper** then confirm **Install / enable** if the local bridge is missing. VoidEye checks the Shell major version, upgrades only its own old per-user extension from the bundled ZIP, and enables it when recognized by GNOME. If a new login is needed, VoidEye tells you to save your work and log out/in; press Start Wallpaper again. Preview, normal startup and login autostart never install an extension silently. No global version checks are disabled.
+
+## Manual setup (alternative)
 
 1. Verify your GNOME Shell major version with `gnome-shell --version`. This experimental package targets **46, 48 and 51.x (including 51.2)**, Wayland only. Do not disable GNOME’s version checks. Preview works independently without this extension.
 2. From the extracted Linux build: `gnome-extensions install ./voideye@oulmat.github.io.shell-extension.zip`. For an intentional upgrade of your existing copy, add `--force`. If GNOME does not discover a newly installed extension yet, log out and back in once.
