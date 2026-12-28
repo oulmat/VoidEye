@@ -11,8 +11,10 @@ use winit::window::{Window, WindowAttributes};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, ConnectionExt, KeyButMask, MapState, PropMode, Window as Xid,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt, EventMask, KeyButMask,
+    MapState, PropMode, Window as Xid,
 };
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::NONE;
@@ -31,11 +33,19 @@ x11rb::atom_manager! {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Attachment {
+    root: Xid,
+    outer: Xid,
+    check_at: Instant,
+    was_down: bool,
+    armed: bool,
+}
+
 struct X11 {
     conn: RustConnection,
     a: Atoms,
-    // Window -> (X screen root, next safety check, whether a press began on the desktop).
-    windows: HashMap<Xid, (Xid, Instant, bool, bool)>,
+    windows: HashMap<Xid, Attachment>,
 }
 thread_local! { static STATE: RefCell<Option<X11>> = const { RefCell::new(None) }; }
 
@@ -152,24 +162,128 @@ impl X11 {
         }
         Ok(())
     }
-    fn empty_frame(&self, w: Xid, root: Xid) -> ResultX<()> {
+    fn empty_frame(&self, w: Xid, root: Xid) -> ResultX<Xid> {
         // Only the root child can intercept the input of underlying applications.
         // Intermediate wrapper windows *within* an empty outer frame are harmless.
         let mut cur = w;
         for _ in 0..12 {
-            let tree = self.conn.query_tree(cur).map_err(err)?.reply().map_err(err)?;
+            let tree = self
+                .conn
+                .query_tree(cur)
+                .map_err(err)?
+                .reply()
+                .map_err(err)?;
             if tree.parent == root || cur == w {
-                let rects = self.conn.shape_get_rectangles(cur, SK::INPUT).map_err(err)?.reply().map_err(err)?;
-                if rects.rectangles.iter().any(|r| r.width != 0 && r.height != 0) {
+                let rects = self
+                    .conn
+                    .shape_get_rectangles(cur, SK::INPUT)
+                    .map_err(err)?
+                    .reply()
+                    .map_err(err)?;
+                if rects
+                    .rectangles
+                    .iter()
+                    .any(|r| r.width != 0 && r.height != 0)
+                {
                     return Err(format!("X11 window {cur:#x} (client={w:#x}) has a nonempty input region {:?}; refusing a potentially input-catching wallpaper.", rects.rectangles.iter().take(2).collect::<Vec<_>>()));
                 }
             }
-            if tree.parent == root { return Ok(()); }
-            if tree.parent == NONE || tree.parent == cur { break; }
+            if tree.parent == root {
+                return Ok(cur);
+            }
+            if tree.parent == NONE || tree.parent == cur {
+                break;
+            }
             cur = tree.parent;
         }
         Err("Could not verify an input-transparent desktop surface".into())
     }
+    // These are per-client event subscriptions, not edits to another client's
+    // window or input region. The WM remains responsible for its own frame.
+    fn watch(&self, w: Xid, outer: Xid) -> ResultX<()> {
+        for id in [w, outer] {
+            self.conn
+                .shape_select_input(id, true)
+                .map_err(err)?
+                .check()
+                .map_err(err)?;
+            self.conn
+                .change_window_attributes(
+                    id,
+                    &ChangeWindowAttributesAux::new()
+                        .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE),
+                )
+                .map_err(err)?
+                .check()
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    fn verify_focus(&self, w: Xid, outer: Xid) -> ResultX<()> {
+        let focus = self
+            .conn
+            .get_input_focus()
+            .map_err(err)?
+            .reply()
+            .map_err(err)?
+            .focus;
+        if focus == w || focus == outer {
+            return Err("A no-input wallpaper surface acquired focus; stopped to protect desktop interaction.".into());
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, w: Xid) {
+        if let Some(record) = self.windows.remove(&w) {
+            // These requests affect our own wallpaper and our own event selection.
+            // Never change a WM frame's shape, grab or visibility.
+            let _ = self.conn.unmap_window(w).map(|p| p.check());
+            for id in [w, record.outer] {
+                let _ = self.conn.shape_select_input(id, false).map(|p| p.check());
+                let _ = self
+                    .conn
+                    .change_window_attributes(
+                        id,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+                    )
+                    .map(|p| p.check());
+            }
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn drain_guard_events(&mut self) -> ResultX<()> {
+        // React to a changed input/bounding shape, a new frame, or focus
+        // changes without waiting two seconds for the periodic audit. Bound
+        // event processing so a busy WM cannot keep the render loop spinning.
+        let now = Instant::now();
+        for _ in 0..64 {
+            let Some(event) = self.conn.poll_for_event().map_err(err)? else {
+                return Ok(());
+            };
+            let affected = match event {
+                Event::ShapeNotify(e) => e.affected_window,
+                Event::ReparentNotify(e) => e.window,
+                Event::ConfigureNotify(e) => e.window,
+                Event::UnmapNotify(e) => e.window,
+                Event::DestroyNotify(e) => e.window,
+                Event::FocusIn(e) => e.event,
+                _ => continue,
+            };
+            for (&client, record) in &mut self.windows {
+                if affected == client || affected == record.outer {
+                    record.check_at = now;
+                }
+            }
+        }
+        // If the queue is busy, do the safety audit now rather than delay it.
+        for record in self.windows.values_mut() {
+            record.check_at = now;
+        }
+        Ok(())
+    }
+
     fn prepare(&self, w: Xid, root: Xid) -> ResultX<()> {
         let c = &self.conn;
         let a = &self.a;
@@ -295,7 +409,11 @@ pub fn attach(window: &Window) -> ResultX<()> {
         // winit tracks visibility internally: mapping solely through x11rb makes
         // its first VisibilityNotify unmap the window. Keep the bounding region empty
         // during winit's MapRaised request; reveal only after checking the actual stack.
-        x.conn.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, w, 0, 0, &[]).map_err(err)?.check().map_err(err)?;
+        x.conn
+            .shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, w, 0, 0, &[])
+            .map_err(err)?
+            .check()
+            .map_err(err)?;
         window.set_visible(true);
         let result = (|| {
             let until = Instant::now() + Duration::from_millis(750);
@@ -323,31 +441,33 @@ pub fn attach(window: &Window) -> ResultX<()> {
             // A reparenting WM may subscribe to ShapeNotify only after it has
             // managed the client; resend the same empty region on OUR window and
             // give it time to mirror it. Never write properties on the WM frame.
-            x.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, w, 0, 0, &[]).map_err(err)?.check().map_err(err)?;
-            let shape_deadline=Instant::now()+Duration::from_millis(450);
-            loop {
+            x.conn
+                .shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, w, 0, 0, &[])
+                .map_err(err)?
+                .check()
+                .map_err(err)?;
+            let shape_deadline = Instant::now() + Duration::from_millis(450);
+            let outer = loop {
                 match x.empty_frame(w, root) {
-                    Ok(()) => break,
+                    Ok(frame) => break frame,
                     Err(e) if Instant::now() >= shape_deadline => return Err(e),
                     Err(_) => std::thread::sleep(Duration::from_millis(12)),
                 }
-            }
-            if x.conn
-                .get_input_focus()
-                .map_err(err)?
-                .reply()
-                .map_err(err)?
-                .focus
-                == w
-            {
-                return Err(
-                    "Window manager focused a no-input desktop surface; wallpaper refused".into(),
-                );
-            }
+            };
+            x.watch(w, outer)?;
+            x.verify_focus(w, outer)?;
             // Restore the default visual bounds only. INPUT remains explicitly empty.
-            x.conn.shape_mask(SO::SET, SK::BOUNDING, w, 0, 0, NONE).map_err(err)?.check().map_err(err)?;
+            x.conn
+                .shape_mask(SO::SET, SK::BOUNDING, w, 0, 0, NONE)
+                .map_err(err)?
+                .check()
+                .map_err(err)?;
             x.stacking(root, w, true)?;
-            x.empty_frame(w, root)?;
+            let final_outer = x.empty_frame(w, root)?;
+            if final_outer != outer {
+                return Err("WM replaced the frame during X11 wallpaper activation.".into());
+            }
+            x.verify_focus(w, final_outer)?;
             let mask = x
                 .conn
                 .query_pointer(root)
@@ -358,12 +478,15 @@ pub fn attach(window: &Window) -> ResultX<()> {
             // Do not turn a button already held during startup into the first wallpaper click.
             x.windows.insert(
                 w,
-                (
+                Attachment {
                     root,
-                    Instant::now() + Duration::from_secs(2),
-                    mask.contains(KeyButMask::BUTTON1),
-                    false,
-                ),
+                    outer: final_outer,
+                    // Force a new audit on the first poll, after the WM has
+                    // processed the visual BOUNDING restoration event.
+                    check_at: Instant::now(),
+                    was_down: mask.contains(KeyButMask::BUTTON1),
+                    armed: false,
+                },
             );
             Ok(())
         })();
@@ -385,20 +508,18 @@ pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
         return suppressed;
     };
     x11(|x| {
-        let (root, deadline, was_down, armed) = *x.windows.get(&w).ok_or("Unattached surface")?;
-        if Instant::now() >= deadline {
-            let valid = x
-                .wm(root)
-                .and_then(|_| x.stacking(root, w, true))
-                .and_then(|_| x.empty_frame(w, root));
-            if let Err(e) = valid {
-                let _ = x.conn.unmap_window(w).map(|p| p.check());
-                let _ = x.conn.flush();
-                x.windows.remove(&w);
-                eprintln!("Wallpaper stopped: {e}");
-                return Ok(suppressed);
+        x.drain_guard_events()?;
+        let mut record = *x.windows.get(&w).ok_or("Unattached surface")?;
+        let root = record.root;
+        if Instant::now() >= record.check_at {
+            x.wm(root)?;
+            x.stacking(root, w, true)?;
+            let outer = x.empty_frame(w, root)?;
+            x.verify_focus(w, outer)?;
+            if outer != record.outer {
+                return Err("WM changed the wallpaper frame; stopped before reattaching.".into());
             }
-            x.windows.get_mut(&w).unwrap().1 = Instant::now() + Duration::from_secs(2);
+            record.check_at = Instant::now() + Duration::from_secs(2);
         }
         let p = x
             .conn
@@ -409,6 +530,12 @@ pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
         if !p.same_screen {
             return Ok(suppressed);
         }
+        // QueryPointer already runs for animation; an immediate hit on our
+        // supposedly click-through root child is strong contrary evidence.
+        // Never translate that hit into animation input or try to replay it.
+        if p.child != NONE && x.windows.values().any(|a| a.root == root && a.outer == p.child) {
+            return Err("Wallpaper frame intercepted the X11 pointer; stopped to protect desktop interaction.".into());
+        }
         let (px, py) = (i32::from(p.root_x), i32::from(p.root_y));
         let on_monitor = (i64::from(px) - i64::from(monitor.left)).ge(&0)
             && (i64::from(px) - i64::from(monitor.left)) < i64::from(monitor.width)
@@ -418,10 +545,10 @@ pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
         // Only a new press on the actual root is eligible. No foreground app,
         // panel, file manager, popup, icon or settings-window click is consumed.
         let root_hit = p.child == NONE && on_monitor;
-        let armed = down && if was_down { armed } else { root_hit };
-        let record = x.windows.get_mut(&w).unwrap();
-        record.2 = down;
-        record.3 = armed;
+        let armed = down && if record.was_down { record.armed } else { root_hit };
+        record.was_down = down;
+        record.armed = armed;
+        x.windows.insert(w, record);
         Ok(DesktopInput {
             pointer: Some([px, py]),
             left_down: down,
@@ -431,9 +558,8 @@ pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
     .unwrap_or_else(|e| {
         STATE.with(|slot| {
             if let Some(x) = slot.borrow_mut().as_mut() {
-                if x.windows.remove(&w).is_some() {
-                    let _ = x.conn.unmap_window(w).map(|p| p.check());
-                    let _ = x.conn.flush();
+                if x.windows.contains_key(&w) {
+                    x.stop(w);
                     eprintln!("Wallpaper stopped: {e}");
                 }
             }
@@ -444,14 +570,22 @@ pub fn poll(window: &Window, monitor: &MonitorInfo) -> DesktopInput {
 
 /// Only valid for an attached wallpaper; preview never invokes this.
 pub fn healthy(window: &Window) -> bool {
-    let Ok(w) = xid(window) else { return false; };
-    STATE.with(|slot| slot.borrow().as_ref().is_some_and(|x| x.windows.contains_key(&w)))
+    let Ok(w) = xid(window) else {
+        return false;
+    };
+    STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|x| x.windows.contains_key(&w))
+    })
 }
 
 pub fn detach(window: &Window) {
     if let Ok(w) = xid(window) {
         STATE.with(|slot| {
-            if let Some(x) = slot.borrow_mut().as_mut() { x.windows.remove(&w); }
+            if let Some(x) = slot.borrow_mut().as_mut() {
+                x.stop(w);
+            }
         });
     }
 }

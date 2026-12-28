@@ -43,6 +43,7 @@ fn checked(code: i32) -> Result<(), String> {
         10 => "independent WindowServer layer/opacity verification failed",
         11 => "the wallpaper child became active before creating any desktop window",
         12 => "initial hidden application cannot safely be restored without activation",
+        13 => "wallpaper must run in its dedicated non-activating helper bundle",
         _ => "AppKit rejected the desktop setup",
     };
     Err(format!(

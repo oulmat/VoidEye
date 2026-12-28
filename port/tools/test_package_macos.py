@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from package_macos import CPU, bundle, minimum_os, verify_signed_bundle
+from package_macos import CPU, HELPER_PATH, HELPER_ID, bundle, minimum_os, verify_signed_bundle
 
 def fixture(arch="arm64", platform=1, legacy=False):
     cmd = struct.pack("<IIII", 0x24, 16, 0x0C0100, 0x0D0000) if legacy else struct.pack("<6I",0x32,24,platform,0x0C0100,0x0D0000,0)
@@ -44,6 +44,13 @@ class PackageTest(unittest.TestCase):
         self.assertTrue(os.access(target,os.X_OK))
         self.assertTrue((self.dst/"Contents/Resources/LICENSE").is_file())
         self.assertEqual(info["LSMinimumSystemVersion"],"12.1.0")
+        helper = self.dst / HELPER_PATH / "Contents"
+        agent_info = plistlib.loads((helper / "Info.plist").read_bytes())
+        self.assertEqual(agent_info["CFBundleIdentifier"], HELPER_ID)
+        self.assertIs(agent_info["LSUIElement"], True)
+        self.assertNotEqual(info["CFBundleIdentifier"], agent_info["CFBundleIdentifier"])
+        self.assertEqual((helper / "MacOS/voideye-port").read_bytes(), self.binary.read_bytes())
+        self.assertTrue(os.access(helper / "MacOS/voideye-port", os.X_OK))
         with self.assertRaises(ValueError):
             bundle(self.binary, self.dst, "arm64")
 
@@ -67,6 +74,7 @@ class PackageTest(unittest.TestCase):
         self.assertIn("Apple notarization: absent", result.stdout)
         self.assertTrue(zip_path.is_file())
         self.assertTrue((self.dst / "Contents/_CodeSignature/CodeResources").is_file())
+        self.assertTrue((self.dst / HELPER_PATH / "Contents/_CodeSignature/CodeResources").is_file())
         # Refuse to overwrite the verified archive or app.
         original_zip = zip_path.read_bytes()
         again = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -83,6 +91,14 @@ class PackageTest(unittest.TestCase):
         (restored / "Contents/Resources/LICENSE").write_text("intentionally invalid sealed resource")
         with self.assertRaisesRegex(ValueError, "codesign failed"):
             verify_signed_bundle(restored, arch)
+        helper_tamper = Path(self.tmp.name) / "helper-tamper-test"
+        helper_tamper.mkdir()
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", str(zip_path), str(helper_tamper)],
+                       check=True, timeout=60)
+        modified_helper = helper_tamper / self.dst.name
+        (modified_helper / HELPER_PATH / "Contents/Resources/LICENSE").write_text("intentionally invalid helper resource")
+        with self.assertRaisesRegex(ValueError, "codesign failed"):
+            verify_signed_bundle(modified_helper, arch)
         # Regression from the physical M-series Mac: the bundle's embedded
         # signature required a resource seal that the prior ZIP was missing.
         missing_dir = Path(self.tmp.name) / "missing-seal-test"

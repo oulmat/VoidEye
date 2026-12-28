@@ -1,4 +1,6 @@
 mod gpu;
+#[cfg(any(target_os = "macos", test))]
+mod macos_helper;
 mod platform;
 mod settings;
 mod shader;
@@ -50,6 +52,27 @@ fn parse() -> Result<Option<Options>, String> {
 }
 fn run() -> Result<(), String> {
     let Some(o) = parse()? else { return Ok(()); };
+    #[cfg(target_os = "macos")]
+    {
+        let current=std::env::current_exe().map_err(|e| e.to_string())?;
+        if macos_helper::is_wallpaper_helper(&current) && o.mode!=Mode::Wallpaper {
+            return Err("The wallpaper agent supports --wallpaper only; open VoidEye.app for settings.".into());
+        }
+        if o.mode==Mode::Wallpaper {
+            let program=macos_helper::wallpaper_program(&current)?;
+            if program!=current {
+                // Keep the command-line contract, but launch a separate LS
+                // identity without creating AppKit/foreground settings here.
+                let mut cmd=std::process::Command::new(program);
+                cmd.arg("--wallpaper").arg("--config-dir").arg(&o.dir);
+                if let Some(duration)=o.duration {
+                    cmd.arg("--duration-ms").arg(duration.as_millis().to_string());
+                }
+                let status=cmd.status().map_err(|e| e.to_string())?;
+                return if status.success() {Ok(())} else {Err(format!("wallpaper agent exited ({status})"))};
+            }
+        }
+    }
     match o.mode {
         Mode::SelfTest => {
             println!("{}", gpu::self_test()?);

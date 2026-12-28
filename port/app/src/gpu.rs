@@ -357,3 +357,6 @@ mod tests {
         assert_eq!(size(scissor(&f, true, false)), (0, 0));
     }
 }
+#[path = "gpu_soft.rs"]
+mod soft;
+pub use soft::{scaled_input, SoftwarePacer, SoftwarePolicy, SoftwareTarget};

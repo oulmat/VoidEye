@@ -27,7 +27,10 @@ impl Process {
         if self.running() {
             return Ok(());
         }
-        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        let exe=std::env::current_exe().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let exe=if mode=="--wallpaper" {crate::macos_helper::wallpaper_program(&exe)?} else {exe};
+        let mut cmd = Command::new(exe);
         cmd.arg(mode)
             .arg("--config-dir")
             .arg(dir)

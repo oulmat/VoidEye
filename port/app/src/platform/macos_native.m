@@ -18,6 +18,8 @@ typedef struct {
 static char veDisplayKey;
 static char veLevelKey, veNextRegistryCheckKey, veRevealKey;
 static VEStartupVisibility veStartup;
+static NSString *const veSettingsBundle = @"io.github.oulmat.voideye";
+static NSString *const veWallpaperBundle = @"io.github.oulmat.voideye.wallpaper";
 
 @interface VEWindowReveal : NSObject {
 @public
@@ -34,7 +36,7 @@ static VEStartupVisibility veStartup;
 
 static BOOL noWallpaperFocus(void) {
     NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
-    return !NSApp.isActive && !NSApp.keyWindow &&
+    return !NSApp.isActive && !NSRunningApplication.currentApplication.isActive && !NSApp.keyWindow &&
         (!front || front.processIdentifier!=getpid());
 }
 
@@ -153,6 +155,8 @@ static BOOL advanceReveal(NSWindow *w, VEWindowReveal *state, double now) {
     if (was==VE_GATE_HIDDEN && next==VE_GATE_REVEALING) {
         // From this point NO application-wide unhide may ever be automatic.
         ve_startup_disarm(&veStartup);
+        if (!noWallpaperFocus())
+            return rejectWindow(w,state,VE_GATE_UNSAFE,"wallpaper agent acquired foreground before opacity commit");
         // Two separate snapshots agreed on exact layer AND transparent alpha.
         // Keep checking layer after the opacity change, with no grace period.
         w.alphaValue=1;
@@ -187,21 +191,31 @@ int ve_mac_session(void) {
     uint32_t count = 0;
     return (console && logged && CGGetActiveDisplayList(0, NULL, &count) == kCGErrorSuccess && count) ? 0 : 1;
 }
-// winit 0.30 invokes activateIgnoringOtherApps(false) during its launch
-// callback. Apple's false flag still permits a delayed activation. Start
-// the wallpaper event loop as Prohibited; after that callback (resumed),
-// switch to Accessory because Prohibited processes cannot create windows.
+// The patched Winit wallpaper event loop sends NO activation request and
+// starts directly as Accessory. Its packaged helper is a distinct LSUIElement
+// app, not the already-active settings bundle. Never switch from Prohibited
+// during normal startup (an old activation request might survive the change).
 int ve_mac_prepare_wallpaper_app(void) {
     if (![NSThread isMainThread]) return 2;
     @autoreleasepool {
         @try {
             if (!NSApp || !noWallpaperFocus()) return 11;
-            const BOOL fromProhibited=NSApp.activationPolicy==NSApplicationActivationPolicyProhibited;
-            ve_startup_prepare(&veStartup,fromProhibited);
-            if (fromProhibited) {
-                if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]) return 3;
-            }
             if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory) return 3;
+            NSString *bundle=NSBundle.mainBundle.bundleIdentifier;
+            NSString *registered=NSRunningApplication.currentApplication.bundleIdentifier;
+            // Unbundled development builds are allowed; a packaged settings
+            // process must delegate to the dedicated background executable.
+            if (bundle.length && (![bundle isEqualToString:veWallpaperBundle] ||
+                ![registered isEqualToString:veWallpaperBundle])) {
+                fprintf(stderr,"macOS wallpaper runtime: unexpected packaged launch identity (bundle=%s, LaunchServices=%s)\n",
+                    bundle.UTF8String,registered.length ? registered.UTF8String : "missing");
+                return 13;
+            }
+            ve_startup_prepare(&veStartup, !bundle.length || [bundle isEqualToString:veWallpaperBundle]);
+            fprintf(stderr,"macOS wallpaper runtime: launch bundle=%s, LaunchServices=%s, accessory/no-activation (own=%d foreground=%d)\n",
+                bundle.length ? bundle.UTF8String : "unbundled",
+                registered.length ? registered.UTF8String : "unbundled",(int)getpid(),
+                (int)NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
             if (!noWallpaperFocus()) return 11;
             // Prefer clearing the launch-hidden application before creating
             // ANY NSWindow. If AppKit has internal windows or the hidden
@@ -435,6 +449,11 @@ int ve_mac_healthy(void *handle) {
             const double now = NSProcessInfo.processInfo.systemUptime;
             NSNumber *next = objc_getAssociatedObject(w, &veNextRegistryCheckKey);
             if (orderedOut || appHidden || now >= next.doubleValue) {
+                if (!noWallpaperFocus())
+                    return rejectWindow(w,state,VE_GATE_UNSAFE,
+                        "phase=%d wallpaper became active in LaunchServices (app=%d running-app=%d front-self=%d key=%d)",
+                        phase,NSApp.isActive,NSRunningApplication.currentApplication.isActive,
+                        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier==getpid(),w.isKeyWindow);
                 if (NSApp.activationPolicy!=NSApplicationActivationPolicyAccessory)
                     return rejectWindow(w,state,VE_GATE_UNSAFE,"phase=%d activation policy changed (%ld)",phase,(long)NSApp.activationPolicy);
                 if (ve_mac_session()!=0)
@@ -597,6 +616,7 @@ void ve_mac_poll(void *handle, VESample *out) {
             out->u = u; out->v = v; out->valid = 1;
             NSRunningApplication *me = NSRunningApplication.currentApplication;
             if (front.processIdentifier == me.processIdentifier) return;
+            if ([front.bundleIdentifier isEqualToString:veSettingsBundle]) return;
             if (me.bundleIdentifier && [me.bundleIdentifier isEqual:front.bundleIdentifier]) return;
             // CLI builds may have no bundle ID. Unknown executable identity -> no clicks.
             if (!me.executableURL || !front.executableURL || [me.executableURL isEqual:front.executableURL]) return;

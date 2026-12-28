@@ -435,6 +435,7 @@ impl Console {
         ui.label(RichText::new(format!("// {} : {}", L::Live.t(), name)).color(ACCENT));
         let w = ui.available_width().clamp(120., 700.);
         if let Some(p) = self.preview.as_mut() {
+            p.set_other_renderer(self.wall.running() || self.external.running());
             p.ui(ui, &self.c, w);
         } else {
             ui.label(tr(T::PreviewUnavailable));

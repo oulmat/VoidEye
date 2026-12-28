@@ -1,4 +1,7 @@
-use crate::{gpu::EyeRenderer, shader::for_pack};
+use crate::{
+    gpu::{EyeRenderer, SoftwarePacer, SoftwarePolicy},
+    shader::for_pack,
+};
 use eframe::{egui, egui_wgpu::RenderState};
 use std::time::{Duration, Instant};
 use voideye_core::{
@@ -20,6 +23,9 @@ struct Target {
 }
 pub(super) struct Preview {
     state: RenderState,
+    software: Option<SoftwarePolicy>,
+    pacer: SoftwarePacer,
+    other_renderer: bool,
     target: Option<Target>,
     engine: Option<EyeRenderer>,
     anim: Animation,
@@ -32,8 +38,12 @@ pub(super) struct Preview {
 impl Preview {
     pub fn new(state: RenderState) -> Self {
         let now = Instant::now();
+        let software = SoftwarePolicy::from_adapter(&state.adapter);
         Self {
             state,
+            software,
+            pacer: SoftwarePacer::default(),
+            other_renderer: false,
             target: None,
             engine: None,
             anim: Animation::new(seed("settings-preview")),
@@ -95,6 +105,14 @@ impl Preview {
             self.state.renderer.write().free_texture(&t.id);
         }
     }
+    pub fn set_other_renderer(&mut self, active: bool) {
+        if self.software.is_some() && self.other_renderer && !active {
+            self.last = Instant::now();
+            self.prev = None;
+            self.pointer.reset(self.last);
+        }
+        self.other_renderer = active;
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, c: &Config, width: f32) {
         let now = Instant::now();
         let key = c.design_key();
@@ -112,10 +130,38 @@ impl Preview {
             self.last = now;
             return;
         }
+        let russian = c.language == voideye_core::contracts::Language::Russian;
+        if let Some(policy) = self.software {
+            if self.other_renderer {
+                // A stale preview must be visibly labelled; do not compile/rasterize
+                // another eye while the software wallpaper process uses CPU.
+                ui.painter().rect_filled(rect, 1., egui::Color32::BLACK);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if russian {
+                        "[ ПРЕДПРОСМОТР НА ПАУЗЕ ]"
+                    } else {
+                        "[ PREVIEW PAUSED ]"
+                    },
+                    egui::FontId::monospace(14.),
+                    egui::Color32::LIGHT_GRAY,
+                );
+                ui.small(if russian {"Программный GPU: останови обои для живого предпросмотра, чтобы интерфейс не зависал."}else{"Software graphics: stop wallpaper/external preview to resume the live monitor and keep the interface responsive."});
+                self.last = now;
+                self.pointer.reset(now);
+                return;
+            }
+            ui.small(if russian{format!("CPU-рендер: до {} кадр/с, 320px максимум, адаптивная задержка; параметры сохранены.",policy.rate(4,1))}
+                else{format!("CPU rendering: up to {} FPS, max 320px, adaptive delay; saved settings unchanged.",policy.rate(4,1))});
+        }
         let pix = ui.ctx().pixels_per_point();
         // Keep a responsive preview without rendering a 4K monitor inside the editor.
         let w = (((rect.width() * pix).clamp(128., 704.) / 16.).round() as u32) * 16;
-        let dims = [w, w * 9 / 16];
+        let dims = self
+            .software
+            .map_or([w, w * 9 / 16], |p| p.preview_size(w, w * 9 / 16));
+        let w = dims[0];
         let pos = if response.hovered() {
             ui.input(|i| i.pointer.hover_pos())
         } else {
@@ -141,11 +187,15 @@ impl Preview {
             self.pointer.sample(now, xy, true, false, c);
         }
         let input = self.pointer.sample(now, xy, left, false, c);
-        let frame_time = Duration::from_secs_f32(1. / (c.fps_limit.clamp(1, 24) as f32));
+        let rate = self
+            .software
+            .map_or(c.fps_limit.clamp(1, 24), |p| p.rate(c.fps_limit.min(4), 1));
+        let frame_time = Duration::from_secs_f32(1. / rate as f32);
+        let ready = self.software.is_none() || self.pacer.ready(now, rate, &self.state.device);
         let dt = now.saturating_duration_since(self.last);
         let changed =
             self.prev.as_ref() != Some(c) || self.target.as_ref().is_none_or(|t| t.size != dims);
-        if self.error.is_none() && (changed || dt >= frame_time) {
+        if self.error.is_none() && ready && (changed || dt >= frame_time) {
             let result = (|| -> Result<(), String> {
                 let shader = for_pack(c.eye_pack.as_deref())?;
                 if let Some(renderer) = self.engine.as_mut() {
@@ -162,13 +212,18 @@ impl Preview {
                     top: 0,
                     width: w,
                     height: dims[1],
-                    refresh_hz: 24,
+                    refresh_hz: if self.software.is_some() { rate } else { 24 },
                     dpi: 96,
                     primary: true,
                 };
-                let f = self
-                    .anim
-                    .frame(&monitor, c, input, dt.as_secs_f32().min(0.1), c.quality);
+                let f = self.anim.frame(
+                    &monitor,
+                    c,
+                    input,
+                    dt.as_secs_f32()
+                        .min(if self.software.is_some() { 1.0 } else { 0.1 }),
+                    self.software.map_or(c.quality, |p| p.quality(c.quality)),
+                );
                 gpu.prepare(
                     &self.state.queue,
                     &f,
@@ -198,7 +253,11 @@ impl Preview {
                     });
                     gpu.draw(&mut pass);
                 }
+                let began = Instant::now();
                 self.state.queue.submit(Some(enc.finish()));
+                if self.software.is_some() {
+                    self.pacer.submitted(began, &self.state.queue);
+                }
                 Ok(())
             })();
             self.error = result.err();
@@ -226,8 +285,11 @@ impl Preview {
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                 egui::Color32::WHITE,
             );
-            ui.ctx()
-                .request_repaint_after(frame_time.saturating_sub(self.last.elapsed()));
+            ui.ctx().request_repaint_after(if self.software.is_some() {
+                frame_time
+            } else {
+                frame_time.saturating_sub(self.last.elapsed())
+            });
         }
     }
 }

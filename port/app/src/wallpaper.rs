@@ -1,5 +1,5 @@
 use crate::{
-    gpu::{self, EyeRenderer},
+    gpu::{self, EyeRenderer, SoftwarePacer, SoftwarePolicy, SoftwareTarget},
     platform,
     shader::ShaderKey,
 };
@@ -218,6 +218,11 @@ struct Output {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: EyeRenderer,
+    software: Option<SoftwarePolicy>,
+    soft_target: Option<SoftwareTarget>,
+    soft_pacer: SoftwarePacer,
+    last_software_black: bool,
+    presented: u64,
     sc: wgpu::SurfaceConfiguration,
     render_format: wgpu::TextureFormat,
     window: Arc<Window>,
@@ -268,6 +273,10 @@ impl Output {
             force_fallback_adapter: false,
         }))
         .ok_or("No compatible rendering adapter")?;
+        let software = SoftwarePolicy::from_adapter(&adapter);
+        if let Some(policy) = software {
+            eprintln!("CPU graphics fallback: {} — up to {} FPS, reduced resolution and shader quality; settings are unchanged",adapter.get_info().name,policy.fps);
+        }
         let limits = gpu::required_limits(&adapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -314,7 +323,15 @@ impl Output {
         let topology = topology(&info);
         info.width = sc.width;
         info.height = sc.height;
-        let renderer = EyeRenderer::new(&device, render_format, shader_key(cfg)?)?;
+        let renderer = EyeRenderer::new(
+            &device,
+            if software.is_some() {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                render_format
+            },
+            shader_key(cfg)?,
+        )?;
         let seed = animation::seed(&info.id);
         let now = Instant::now();
         Ok(Self {
@@ -326,6 +343,11 @@ impl Output {
             device,
             queue,
             renderer,
+            software,
+            soft_target: None,
+            soft_pacer: SoftwarePacer::default(),
+            last_software_black: false,
+            presented: 0,
             sc,
             render_format,
             window,
@@ -359,11 +381,12 @@ impl Output {
         self.info.height = size.height;
         self.retries = 0;
         self.retry_after = None;
+        self.last_software_black = false;
         self.last = Instant::now();
         Ok(())
     }
 
-    fn draw(&mut self, cfg: &Config, desktop: bool) -> Result<(), String> {
+    fn draw(&mut self, cfg: &Config, desktop: bool, displays: usize) -> Result<(), String> {
         self.health.check()?;
         if self.retry_after.is_some_and(|t| Instant::now() < t) {
             return Ok(());
@@ -373,10 +396,18 @@ impl Output {
             return Ok(());
         }
         let now = Instant::now();
+        if let Some(policy) = self.software {
+            if !self
+                .soft_pacer
+                .ready(now, policy.rate(cfg.fps_limit, displays), &self.device)
+            {
+                return Ok(());
+            }
+        }
         let dt = now
             .saturating_duration_since(self.last)
             .as_secs_f32()
-            .min(0.10);
+            .min(if self.software.is_some() { 1.0 } else { 0.10 });
         self.last = now;
         let sample = if desktop {
             let input = platform::poll(&self.window, &self.info);
@@ -407,9 +438,30 @@ impl Output {
             self.pointer
                 .sample(now, self.local_cursor, self.local_button, false, cfg)
         };
-        let frame = self
-            .animation
-            .frame(&self.info, cfg, sample, dt, cfg.quality);
+        let frame = if let Some(policy) = self.software {
+            let size = policy.wallpaper_size(self.info.width, self.info.height, displays);
+            if self.soft_target.as_ref().is_none_or(|t| t.size != size) {
+                self.soft_target =
+                    Some(SoftwareTarget::new(&self.device, size, self.render_format)?);
+                self.last_software_black = false;
+                eprintln!(
+                    "CPU eye target: {}x{} for {}x{} output",
+                    size[0], size[1], self.info.width, self.info.height
+                );
+            }
+            let (m, input) = gpu::scaled_input(&self.info, sample, size);
+            self.animation
+                .frame(&m, cfg, input, dt, policy.quality(cfg.quality))
+        } else {
+            self.animation
+                .frame(&self.info, cfg, sample, dt, cfg.quality)
+        };
+        let black = self.software.is_some() && frame.clock[2] >= 0.995;
+        // The last opaque-black swapchain image is already on screen. The timer
+        // still samples the pointer and animation, so movement wakes it up.
+        if black && self.last_software_black {
+            return Ok(());
+        }
         let look = animation::look_for(cfg, 2, Some(&self.animation));
         let target = match self.surface.get_current_texture() {
             Ok(t) => t,
@@ -418,6 +470,7 @@ impl Output {
                     return Err("Surface stayed lost/outdated after 3 reconfigurations; stopped instead of retrying indefinitely.".into());
                 }
                 self.retries += 1;
+                self.last_software_black = false;
                 configure(&self.surface, &self.device, &self.sc, &self.health)?;
                 self.retry_after = Some(now + Duration::from_millis(100u64 << self.retries));
                 return Ok(());
@@ -450,7 +503,7 @@ impl Output {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Eye"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: self.soft_target.as_ref().map(|t| &t.view).unwrap_or(&view),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -463,8 +516,31 @@ impl Output {
             });
             self.renderer.draw(&mut pass);
         }
+        if let Some(soft) = &self.soft_target {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CPU scaled presentation"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            soft.draw(&mut pass);
+        }
+        let began = Instant::now();
         self.queue.submit(Some(enc.finish()));
         target.present();
+        if self.software.is_some() {
+            self.soft_pacer.submitted(began, &self.queue);
+            self.last_software_black = black;
+        }
+        self.presented = self.presented.saturating_add(1);
         self.health.check()?;
         #[cfg(target_os = "macos")]
         if desktop && !self.first_frame_reported {
@@ -485,8 +561,11 @@ struct App {
     next: Instant,
     reload_at: Instant,
     topology_at: Instant,
+    input_at: Instant,
     duration: Option<Duration>,
     until: Option<Instant>,
+    startup_deadline: Option<Instant>,
+    presented: u64,
     error: Option<String>,
     control_closed: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
@@ -556,9 +635,6 @@ impl App {
             let out = Output::new(window.clone(), &self.instance, info, &self.cfg)?;
             self.outputs.insert(window.id(), out);
         }
-        if self.until.is_none() {
-            self.until = self.duration.map(|d| Instant::now() + d);
-        }
         Ok(())
     }
     fn reload(&mut self, loop_: &ActiveEventLoop) -> Result<(), String> {
@@ -620,6 +696,15 @@ impl ApplicationHandler for App {
             loop_.exit();
             return;
         }
+        #[cfg(target_os = "linux")]
+        if self.desktop
+            && matches!(ev, WindowEvent::MouseInput { .. })
+            && self.outputs.contains_key(&id)
+        {
+            self.fail(loop_,"Unexpected mouse input targeted wallpaper; stopped to protect interactive desktop.".into());
+            return;
+        }
+        let displays = self.outputs.len();
         let Some(out) = self.outputs.get_mut(&id) else {
             return;
         };
@@ -671,8 +756,21 @@ impl ApplicationHandler for App {
                 out.local_button = false;
             }
             WindowEvent::RedrawRequested => {
-                if let Err(e) = out.draw(&self.cfg, self.desktop) {
+                let previous = out.presented;
+                if let Err(e) = out.draw(&self.cfg, self.desktop, displays) {
                     self.fail(loop_, e);
+                    return;
+                }
+                self.presented = self
+                    .presented
+                    .saturating_add(out.presented.saturating_sub(previous));
+                if self.until.is_none()
+                    && self.duration.is_some()
+                    && !self.outputs.is_empty()
+                    && self.outputs.values().all(|o| o.presented > 0)
+                {
+                    self.until = self.duration.map(|d| Instant::now() + d);
+                    self.startup_deadline = None;
                 }
             }
             _ => {}
@@ -683,6 +781,44 @@ impl ApplicationHandler for App {
         if self.control_closed.load(Ordering::Acquire) || self.until.is_some_and(|t| now >= t) {
             loop_.exit();
             return;
+        }
+        if self.startup_deadline.is_some_and(|t| now >= t) {
+            self.fail(
+                loop_,
+                "Timed smoke: no frame presented on every selected output within startup deadline."
+                    .into(),
+            );
+            return;
+        }
+        for out in self.outputs.values() {
+            if out.software.is_some() {
+                out.soft_pacer.poll_pending(&out.device);
+            }
+        }
+        // Software rasterization has a deliberately low FPS cap, but pointer edges
+        // must not be sampled only when a GPU frame is due. No raw device events.
+        if self.desktop && now >= self.input_at {
+            self.input_at = now + Duration::from_millis(40);
+            let checked = self
+                .outputs
+                .values_mut()
+                .filter(|o| o.software.is_some() && !o.zero && !o.occluded)
+                .try_for_each(|o| {
+                    let input = platform::poll(&o.window, &o.info);
+                    check_attachment(&o.window)?;
+                    o.pointer.sample(
+                        now,
+                        input.pointer,
+                        input.left_down,
+                        input.suppress_click,
+                        &self.cfg,
+                    );
+                    Ok::<(), String>(())
+                });
+            if let Err(e) = checked {
+                self.fail(loop_, e);
+                return;
+            }
         }
         if now >= self.reload_at {
             if let Err(e) = self.reload(loop_) {
@@ -750,7 +886,12 @@ impl ApplicationHandler for App {
             .min()
             .unwrap_or(60)
             .max(1);
-        let rate = self.cfg.fps_limit.clamp(1, 240).min(min_refresh);
+        let rate = self
+            .outputs
+            .values()
+            .filter_map(|o| o.software)
+            .map(|p| p.rate(self.cfg.fps_limit, self.outputs.len()))
+            .fold(self.cfg.fps_limit.clamp(1, 240).min(min_refresh), u32::min);
         if now >= self.next {
             self.next = now + Duration::from_secs_f64(1.0 / rate as f64);
             for out in self.outputs.values() {
@@ -765,6 +906,24 @@ impl ApplicationHandler for App {
         }
         if let Some(t) = self.until {
             wake = wake.min(t);
+        }
+        if let Some(t) = self.startup_deadline {
+            wake = wake.min(t);
+        }
+        if self
+            .outputs
+            .values()
+            .any(|o| o.software.is_some() && o.soft_pacer.pending())
+        {
+            wake = wake.min(now + Duration::from_millis(25));
+        }
+        if self.desktop
+            && self
+                .outputs
+                .values()
+                .any(|o| o.software.is_some() && !o.zero && !o.occluded)
+        {
+            wake = wake.min(self.input_at);
         }
         loop_.set_control_flow(ControlFlow::WaitUntil(wake));
     }
@@ -783,13 +942,18 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
     if desktop {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder
-            // Prohibited only through winit's automatic launch activation;
-            // create()/resumed safely switches to Accessory before windows.
-            .with_activation_policy(ActivationPolicy::Prohibited)
+            // Opt out of any Winit launch activation request, including the
+            // cooperative false flag. The dedicated agent starts Accessory.
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activation_on_launch(false)
             .with_activate_ignoring_other_apps(false)
             .with_default_menu(false);
     }
     let event_loop = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if desktop {
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    }
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let control_closed = Arc::new(AtomicBool::new(false));
     if std::env::var("VOIDEYE_CONTROL_PIPE").as_deref() == Ok("1") {
@@ -819,8 +983,11 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
         next: now,
         reload_at: now + Duration::from_millis(250),
         topology_at: now + Duration::from_secs(1),
+        input_at: now,
         duration,
         until: None,
+        startup_deadline: duration.map(|_| now + Duration::from_secs(60)),
+        presented: 0,
         error: None,
         control_closed,
         #[cfg(target_os = "macos")]
@@ -829,6 +996,13 @@ pub fn run(config_dir: PathBuf, desktop: bool, duration: Option<Duration>) -> Re
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     if let Some(e) = app.error {
         Err(e)
+    } else if duration.is_some() {
+        if app.presented == 0 || app.until.is_none() {
+            Err("Timed smoke ended without presenting a frame".into())
+        } else {
+            println!("presented frames={}", app.presented);
+            Ok(())
+        }
     } else {
         Ok(())
     }
@@ -858,6 +1032,7 @@ pub fn list_monitors() -> Result<(), String> {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder
             .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activation_on_launch(false)
             .with_activate_ignoring_other_apps(false)
             .with_default_menu(false);
     }

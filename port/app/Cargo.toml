@@ -21,3 +21,8 @@ strip = true
 
 [build-dependencies]
 cc = "1"
+
+# Exact upstream Winit 0.30.13, with an explicit macOS no-activation launch
+# option. Default behavior and all non-macOS source are unchanged.
+[patch.crates-io]
+winit = { path = "../vendor/winit" }

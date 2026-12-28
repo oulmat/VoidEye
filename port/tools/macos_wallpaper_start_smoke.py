@@ -19,6 +19,8 @@ COMMIT="macOS desktop: independent layer and opaque commit verified."
 READY="macOS wallpaper runtime: all selected desktop outputs independently verified"
 PRESENT="macOS wallpaper runtime: first verified GPU frame submitted"
 SETTINGS="macOS settings runtime: first UI update"
+AGENT=("macOS wallpaper runtime: launch bundle=io.github.oulmat.voideye.wallpaper, "
+       "LaunchServices=io.github.oulmat.voideye.wallpaper, accessory/no-activation")
 
 class Owned:
     def __init__(self, binary, mode, cfg, lease=False):
@@ -38,7 +40,7 @@ class Owned:
     def _read(self):
         for line in self.proc.stderr:
             self.tail.append(line.rstrip()[:1000])
-            for marker in (COMMIT,READY,PRESENT,SETTINGS):
+            for marker in (COMMIT,READY,PRESENT,SETTINGS,AGENT):
                 if marker in line:
                     self.markers.add(marker)
 
@@ -89,8 +91,8 @@ class Owned:
 def one_start(binary,cfg,peer=None):
     with Owned(binary,"--wallpaper",cfg,lease=True) as wallpaper:
         wallpaper.wait_marker(READY,8)
-        if COMMIT not in wallpaper.markers:
-            raise RuntimeError("runtime reported readiness without independent WindowServer commit evidence")
+        if COMMIT not in wallpaper.markers or AGENT not in wallpaper.markers:
+            raise RuntimeError("runtime reported readiness without distinct background bundle identity and WindowServer commit evidence")
         # Keep ticking for a full second after native commit: checks actual
         # runtime health, not just a successful standalone AppKit test.
         until=time.monotonic()+1
@@ -113,15 +115,19 @@ def main():
     if sys.platform!="darwin":
         parser.error("this requires a native macOS GUI session")
     binary=args.binary.resolve(strict=True)
+    helper=binary.parents[1] / "Helpers/VoidEyeWallpaper.app/Contents/MacOS/voideye-port"
+    if not helper.is_file():
+        raise RuntimeError("signed packaged wallpaper helper is missing")
     with tempfile.TemporaryDirectory(prefix="voideye-start-smoke-") as directory:
         cfg=Path(directory)
         with Owned(binary,"--settings",cfg) as peer:
             peer.wait_marker(SETTINGS,10)
             print("Settings peer reached first UI update; starting the owned wallpaper child.",flush=True)
-            one_start(binary,cfg,peer)
-            one_start(binary,cfg,peer)
+            one_start(helper,cfg,peer) # same nested executable settings Start uses
+            one_start(helper,cfg,peer)
+            one_start(binary,cfg,peer) # direct outer CLI delegates to that same agent
             peer.alive()
-    print("PASS: packaged executable, settings peer, two wallpaper Start/Stop private lease cycles.",flush=True)
+    print("PASS: distinct packaged agent, settings peer, two direct Start/Stop cycles plus outer CLI delegation.",flush=True)
 
 if __name__=="__main__":
     try:

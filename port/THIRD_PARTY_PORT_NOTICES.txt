@@ -3,6 +3,12 @@ Includes dependencies for multiple targets; declaration comes from the crates' o
 Texts are indexed by SHA-256 to avoid repetition. This is a notice inventory, not a legal audit.
 VoidEye itself is under MIT (root LICENSE); Rust library copyright is provided separately.
 
+The experimental port vendors winit 0.30.13 (Apache-2.0) from the exact original registry archive
+SHA-256 a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d.
+Upstream license/source notices are retained at port/vendor/winit/LICENSE.
+Downstream changes are confined to three macOS-specific source files and add a default-true
+launch-activation option; see port/vendor/winit/PORT_PATCH.md. No Linux/Windows behavior changed.
+
 ab_glyph 0.2.33 | SPDX metadata: Apache-2.0 | https://github.com/alexheretic/ab-glyph
   LICENSE -> a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9
 
