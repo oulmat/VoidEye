@@ -5,7 +5,7 @@ from pathlib import Path
 import zipfile
 
 UUID = 'voideye@oulmat.github.io'
-FILES = ('extension.js', 'metadata.json', 'wire.js')
+FILES = ('extension.js', 'metadata.json', 'wire.js', 'compat.js')
 
 def package(output):
     root = Path(__file__).resolve().parent / UUID

@@ -281,6 +281,8 @@ jobs:
             mkdir -p port-out/portable
             cp "$app" port-out/portable/
             cp LICENSE port/README.md port/THIRD_PARTY_PORT_NOTICES.txt RUST-LIBRARY-COPYRIGHT.html port-out/portable/
+            node port/gnome/test-compat.mjs
+            node port/gnome/test-wire.mjs
             python3 port/gnome/package_extension.py port-out/portable/voideye@oulmat.github.io.shell-extension.zip
             cp port/gnome/README.md port-out/portable/GNOME.md
             cp port/docs/KDE_WAYLAND.md port/docs/LINUX_POWER.md port/docs/LINUX_TRAY_AUTOSTART.md port-out/portable/

@@ -7,6 +7,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {request, response} from './wire.js';
+import {isWaylandSession} from './compat.js';
 
 const PRI = GLib.PRIORITY_DEFAULT;
 const noFollow = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS;
@@ -65,7 +66,7 @@ export default class VoidEyeExtension extends Extension {
         this._enabled=true;
         this._signals=[];
         try {
-            if (!Meta.is_wayland_compositor() || !Main.layoutManager._backgroundGroup)
+            if (!isWaylandSession(Meta, GLib.getenv('XDG_SESSION_TYPE')) || !Main.layoutManager._backgroundGroup)
                 throw new Error('VoidEye requires GNOME Shell Wayland with its normal background group');
             const dir=GLib.getenv('XDG_RUNTIME_DIR');
             if (!dir || !GLib.path_is_absolute(dir)) throw new Error('Missing private XDG runtime directory');

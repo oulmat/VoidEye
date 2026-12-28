@@ -4,7 +4,7 @@ The extension paints **the application’s actual animated eye**, not a substitu
 
 ## Enable it (no sudo)
 
-1. Verify your GNOME Shell major version with `gnome-shell --version`. This experimental package targets **46 and 48**, Wayland only. Do not disable GNOME’s version checks. Preview works independently without this extension.
+1. Verify your GNOME Shell major version with `gnome-shell --version`. This experimental package targets **46, 48 and 51.x (including 51.2)**, Wayland only. Do not disable GNOME’s version checks. Preview works independently without this extension.
 2. From the extracted Linux build: `gnome-extensions install ./voideye@oulmat.github.io.shell-extension.zip`. For an intentional upgrade of your existing copy, add `--force`. If GNOME does not discover a newly installed extension yet, log out and back in once.
 3. Explicitly enable it: `gnome-extensions enable voideye@oulmat.github.io`. This only enables the bridge. It does not start VoidEye or enable autostart.
 4. Open VoidEye and press **Start Wallpaper**. Version 1 paints the **primary monitor only**. Leave the app’s explicit monitor list empty. Stop Wallpaper or close the controller to restore the normal background.
@@ -22,9 +22,9 @@ From source, first package with `python3 port/gnome/package_extension.py ./voide
 
 ## Checks
 
-`node port/gnome/test-wire.mjs` and `rustc --test port/gnome/wire.rs -o /tmp/voideye-wire-tests && /tmp/voideye-wire-tests` exercise the binary protocol independently. On Linux, `python3 port/gnome/test_renderer.py /path/to/voideye-port` connects an isolated mock compositor to the real wallpaper command. A mock-peer result is **not** a Shell desktop test.
+`node port/gnome/test-compat.mjs`, `node port/gnome/test-wire.mjs` and `rustc --test port/gnome/wire.rs -o /tmp/voideye-wire-tests && /tmp/voideye-wire-tests` exercise the binary protocol independently. On Linux, `python3 port/gnome/test_renderer.py /path/to/voideye-port` connects an isolated mock compositor to the real wallpaper command. A mock-peer result is **not** a Shell desktop test.
 
-Verified on GNOME Shell/Mutter 48.7 in an isolated Debian Wayland session: a real Vulkan software renderer delivered 91 authored frames, a foreground GTK app accepted a click, stopping restored the previous desktop, and disabling removed the socket. GNOME 46 is an API target, not a separately runtime-tested version. A physical GPU, GNOME lock/unlock, and a third-party desktop-icons extension still need desktop testing.
+Verified on GNOME Shell/Mutter 48.7 in an isolated Debian Wayland session: a real Vulkan software renderer delivered 91 authored frames, a foreground GTK app accepted a click, stopping restored the previous desktop, and disabling removed the socket. GNOME 46 and 51.x are API targets, not separately runtime-tested versions. Bridge v2 adds the GNOME 51 metadata and handles removal of the legacy Mutter Wayland predicate; the wire protocol remains v1. The GNOME 51.2 background group, pointer picking and image upload APIs were checked against upstream source. Real GNOME 51.2 desktop testing is still required. A physical GPU, GNOME lock/unlock, and a third-party desktop-icons extension still need desktop testing.
 
 Manual desktop check: start from Settings, test an icon and the background context menu, switch looks, cover the eye with an application and fullscreen it, lock/unlock, stop and disable the extension. The original background should reappear, no icons or windows should move, and other monitors should be unchanged.
 
