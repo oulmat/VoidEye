@@ -48,6 +48,46 @@ static bool do_list(Atom property, Atom expected, Window target, unsigned long *
     if(r!=Success||type!=expected||format!=32||rest!=0){if(data)XFree(data);return false;}
     *items=(unsigned long *)data; return true;
 }
+
+// Keep one live X11 connection while Openbox starts. Merely seeing an
+// _NET_SUPPORTING_WM_CHECK atom does not prove a running, managing WM.
+static bool wm_ready(Atom wm_check, Atom wm_selection, Atom supported) {
+    if(XGetSelectionOwner(d,wm_selection)==None)return false;
+    XWindowAttributes attr;
+    if(!XGetWindowAttributes(d,root,&attr)||
+       !(attr.all_event_masks&SubstructureRedirectMask))return false;
+    unsigned long *ids=NULL,n=0;
+    if(!do_list(wm_check,XA_WINDOW,root,&ids,&n))return false;
+    Window support=n==1?(Window)ids[0]:None;
+    if(ids)XFree(ids);
+    if(support==None||support==root)return false;
+    if(!do_list(wm_check,XA_WINDOW,support,&ids,&n))return false;
+    bool reciprocal=n==1&&(Window)ids[0]==support;
+    if(ids)XFree(ids);
+    if(!reciprocal||!do_list(supported,XA_ATOM,root,&ids,&n))return false;
+    bool supports_stacking=false;
+    for(unsigned long i=0;i<n;++i)if(ids[i]==stacking)supports_stacking=true;
+    if(ids)XFree(ids);
+    return supports_stacking;
+}
+
+static void await_wm(void) {
+    char selection_name[32];
+    snprintf(selection_name,sizeof(selection_name),"WM_S%d",DefaultScreen(d));
+    Atom wm_selection=XInternAtom(d,selection_name,False);
+    Atom wm_check=XInternAtom(d,"_NET_SUPPORTING_WM_CHECK",False);
+    Atom supported=XInternAtom(d,"_NET_SUPPORTED",False);
+    double deadline=seconds()+20;
+    while(seconds()<deadline) {
+        if(wm_ready(wm_check,wm_selection,supported)){
+            puts("PASS Openbox owns the WM selection and EWMH redirect is live");
+            return;
+        }
+        nap();
+    }
+    check(false,"Openbox startup timed out before ICCCM/EWMH ownership and root redirect were established");
+}
+
 static bool clients(Window *wallpaper,int *background,int *foreground) {
     unsigned long *list=NULL,n=0;
     *wallpaper=None; *background=-1; *foreground=-1;
@@ -179,6 +219,7 @@ static void retained_normal(void) {
 }
 
 int main(int argc,char **argv) {
+    setvbuf(stdout,NULL,_IOLBF,0);
     check(argc==3&&getenv("VOIDEYE_ISOLATED_X11_SMOKE")&&strcmp(getenv("VOIDEYE_ISOLATED_X11_SMOKE"),"1")==0,
           "launch only via linux_x11_guard_smoke.sh on an isolated Xvfb");
     exe=argv[1];config_dir=argv[2];
@@ -191,14 +232,41 @@ int main(int argc,char **argv) {
     stacking=XInternAtom(d,"_NET_CLIENT_LIST_STACKING",False);
     window_type=XInternAtom(d,"_NET_WM_WINDOW_TYPE",False);
     desktop_type=XInternAtom(d,"_NET_WM_WINDOW_TYPE_DESKTOP",False);
+    await_wm();
     normal=XCreateSimpleWindow(d,root,100,100,180,120,0,0,0x444444);
+    Atom normal_type=XInternAtom(d,"_NET_WM_WINDOW_TYPE_NORMAL",False);
+    XChangeProperty(d,normal,window_type,XA_ATOM,32,PropModeReplace,(unsigned char *)&normal_type,1);
+    XClassHint class_hint={"voideye-foreground-fixture","VoidEyeRegression"};
+    XSetClassHint(d,normal,&class_hint);
+    XWMHints hints={0};
+    hints.flags=InputHint|StateHint;
+    hints.input=True;
+    hints.initial_state=NormalState;
+    XSetWMHints(d,normal,&hints);
     XStoreName(d,normal,"VoidEye regression foreground client");
     XSelectInput(d,normal,ButtonPressMask|ButtonReleaseMask|StructureNotifyMask);
     XMapWindow(d,normal); XSync(d,False);
-    double deadline=seconds()+5;
+    double deadline=seconds()+15;
     bool managed=false;
-    while(seconds()<deadline) {int b,f;Window w;if(clients(&w,&b,&f)&&f>=0){managed=true;break;}nap();}
-    check(managed,"WM managed the ordinary foreground window");
+    while(seconds()<deadline) {
+        int b,f;Window w;
+        XWindowAttributes normal_attr;
+        if(clients(&w,&b,&f)&&f>=0&&XGetWindowAttributes(d,normal,&normal_attr)
+           &&normal_attr.map_state==IsViewable&&frame(normal)!=None){
+            managed=true;break;
+        }
+        nap();
+    }
+    if(!managed) {
+        XWindowAttributes attr;
+        if(XGetWindowAttributes(d,normal,&attr)) {
+            fprintf(stderr,"ordinary fixture XID=%#lx map_state=%d override_redirect=%d outer=%#lx X11_error=%d\n",
+                    normal,attr.map_state,attr.override_redirect,frame(normal),wm_error);
+        }
+    }
+    check(managed,"WM failed to manage and map the ordinary foreground window");
+    puts("PASS normal client is registered in the EWMH stack and viewable");
+
     press_on_normal();
 
     // Real normal shutdown and click pass-through during animation.

@@ -1,6 +1,26 @@
 name: Experimental Linux and macOS port
+# Targeted pushes deliberately do not establish full CI coverage.
+# Full PRs and ordinary pushes are always checked on all three platforms.
+run-name: >-
+  Portable CI / ${{
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && 'linux' ||
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
+    'all'
+  }} (all = full portable matrix)
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Which portable platform(s) to test; all is the full portable matrix'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - linux
+          - macos-arm64
+          - macos-intel
   push:
     branches: ['port/**']
     paths: ['port/**', '.github/workflows/portable.yml', 'src/animation/**', 'src/animation.rs', 'src/contracts.rs', 'src/i18n.rs', 'shaders/**', 'eye-pack-examples/**']
@@ -9,23 +29,30 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: portable-${{ github.ref }}
+  # An Intel-only fix must not cancel an in-progress Linux or full run.
+  group: >-
+    portable-${{ github.ref }}-${{
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && 'linux' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
+      'all'
+    }}
   cancel-in-progress: true
 jobs:
   portable:
+    name: portable (${{ matrix.package }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            package: linux-x64
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            package: macos-arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            package: macos-x64
+        # A single dynamic include list prevents excluded platforms from
+        # reappearing via GitHub's static matrix include expansion.
+        include: >-
+          ${{ fromJSON(
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","package":"linux-x64"}]' ||
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && '[{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"}]' ||
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && '[{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]' ||
+            '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","package":"linux-x64"},{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]'
+          ) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
