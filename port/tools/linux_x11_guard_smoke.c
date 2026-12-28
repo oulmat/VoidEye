@@ -232,7 +232,6 @@ int main(int argc,char **argv) {
     stacking=XInternAtom(d,"_NET_CLIENT_LIST_STACKING",False);
     window_type=XInternAtom(d,"_NET_WM_WINDOW_TYPE",False);
     desktop_type=XInternAtom(d,"_NET_WM_WINDOW_TYPE_DESKTOP",False);
-    await_wm();
     normal=XCreateSimpleWindow(d,root,100,100,180,120,0,0,0x444444);
     Atom normal_type=XInternAtom(d,"_NET_WM_WINDOW_TYPE_NORMAL",False);
     XChangeProperty(d,normal,window_type,XA_ATOM,32,PropModeReplace,(unsigned char *)&normal_type,1);
@@ -246,6 +245,17 @@ int main(int argc,char **argv) {
     XStoreName(d,normal,"VoidEye regression foreground client");
     XSelectInput(d,normal,ButtonPressMask|ButtonReleaseMask|StructureNotifyMask);
     XMapWindow(d,normal); XSync(d,False);
+    XWindowAttributes before;
+    check(XGetWindowAttributes(d,normal,&before)&&before.map_state==IsViewable&&frame(normal)==normal,
+          "ordinary fixture pre-mapped on root before starting the WM");
+    const char *path=getenv("VOIDEYE_FIXTURE_READY_FILE");
+    check(path&&*path,"private fixture readiness path");
+    FILE *ready=fopen(path,"w");
+    check(ready!=NULL,"write fixture readiness");
+    fprintf(ready,"%#lx\n",normal);
+    check(fclose(ready)==0,"close fixture readiness");
+    puts("PASS ordinary window exists before WM startup");
+    await_wm();
     double deadline=seconds()+15;
     bool managed=false;
     while(seconds()<deadline) {
