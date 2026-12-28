@@ -1,0 +1,80 @@
+name: Recheck pinned macOS Intel runtime
+run-name: macOS Intel runtime only / unchanged signed binary
+# A one-candidate fixture-only retry. Ordinary pushes/PRs use full matrices.
+on:
+  push:
+    branches: ['port/**']
+    paths: ['port/tools/**', '.github/workflows/macos-intel-runtime.yml', '.github/workflows/portable.yml', '.github/workflows/windows.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: macos-intel-runtime-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    if: ${{ github.repository == 'oulmat/VoidEye' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      PINNED_ARTIFACT_ID: '18016272323'
+      PACKAGE: VoidEye-0.2.0-alpha.1-macos-x64-test.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 20
+      - name: Validate fixture and artifact-verification tests
+        run: |
+          test "$(uname -m)" = x86_64
+          python3 -B port/tools/test_intel_runtime_retest.py -v
+          python3 -B port/tools/test_macos_wallpaper_start_smoke.py -v
+      - name: Download exact existing Intel build and verify original package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/voideye-intel-retest"
+          cd "$RUNNER_TEMP/voideye-intel-retest"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$PINNED_ARTIFACT_ID" > metadata.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$PINNED_ARTIFACT_ID/zip" > original-artifact.zip
+          python3 -B "$GITHUB_WORKSPACE/port/tools/intel_runtime_retest.py" original-artifact.zip metadata.json verified
+      - name: Actual packaged native Start/Stop on Intel
+        run: |
+          cd "$RUNNER_TEMP/voideye-intel-retest/verified"
+          set +e
+          python3 -B "$GITHUB_WORKSPACE/port/tools/macos_wallpaper_start_smoke.py" "$PWD/unpacked/VoidEye.app/Contents/MacOS/voideye-port" > runtime-retest.log 2>&1
+          status=$?
+          set -e
+          cat runtime-retest.log
+          if [ "$status" != 0 ]; then
+            echo "Intel runtime recheck: FAIL. Existing candidate remains unverified." >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
+          shasum -a 256 -c SHA256SUMS.txt
+          {
+            echo "EXPERIMENTAL Intel Mac test candidate; not a published release."
+            echo "Identical package ZIP from artifact 18016272323 (run 52210635324), built at source commit 960585b52d825e45c87c5349a256860c890a0243."
+            echo "Outer artifact digest: sha256:a58a0895b06eaf0629a6e009bad7f67cd74d808ec7f277db47e505b799a01853"
+            echo "Runtime test fixture commit: $GITHUB_SHA"
+            echo "No rebuild or repackaging. Original Rust/unit, host and Metal PASS evidence and prior runtime failure in SOURCE_QA_STATUS.txt."
+            echo "Original ZIP checksum, extracted x86_64 bundle identities, executable permissions and strict code signatures verified again."
+            echo "Packaged runtime Start/Stop: PASS under updated fixture on hosted Intel macOS runner."
+            echo "Physical Mac desktop testing and actual login approval/logout/in remain required; not notarized."
+            echo
+            cat runtime-retest.log
+          } > QA_STATUS.txt
+          echo "Intel runtime recheck: PASS. Identical previously built Intel package; no physical Mac test." >> "$GITHUB_STEP_SUMMARY"
+      - name: Save verified Intel runtime retest (original ZIP bytes)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: experimental-macos-x64-runtime-verified
+          path: |
+            ${{ runner.temp }}/voideye-intel-retest/verified/${{ env.PACKAGE }}
+            ${{ runner.temp }}/voideye-intel-retest/verified/SHA256SUMS.txt
+            ${{ runner.temp }}/voideye-intel-retest/verified/QA_STATUS.txt
+            ${{ runner.temp }}/voideye-intel-retest/verified/SOURCE_QA_STATUS.txt
+          if-no-files-found: error
+          retention-days: 7

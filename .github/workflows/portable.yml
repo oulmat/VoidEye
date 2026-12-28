@@ -7,6 +7,7 @@ run-name: >-
     ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && 'macos' ||
     ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
     ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
+    (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ')) && 'runtime-only (separate workflow)' ||
     'all'
   }} (all = full portable matrix)
 on:
@@ -38,11 +39,13 @@ concurrency:
       ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && 'macos' ||
       ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
       ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ')) && 'intel-runtime-only' ||
       'all'
     }}
   cancel-in-progress: true
 jobs:
   portable:
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ')) }}
     name: portable (${{ matrix.package }})
     strategy:
       fail-fast: false
