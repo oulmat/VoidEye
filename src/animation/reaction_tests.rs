@@ -76,6 +76,7 @@ fn design_switch_resets_transient_effects_and_preserves_smooth_gaze() {
     let mut s = sample(0);
     s.xy = [1400, 400];
     s.stress = 0.72;
+    s.click_pulse = crate::input::ClickPulse { serial: 1, age_ms: Some(0) };
     for _ in 0..24 {
         a.frame(&m(), &c, s, 1. / 60., 1.);
     }
@@ -115,6 +116,47 @@ fn pulse_train(times_s: &[f32], t: f32) -> f32 {
     }
     let dt = (t - last_t).max(0.0);
     (energy * (-dt / 0.64).exp() - attack * (-dt / 0.033).exp()).clamp(0.0, 1.0)
+}
+
+#[test]
+fn void_click_train_builds_to_singularity_and_returns_to_idle() {
+    let mut c = Config::default();
+    crate::config::preset(&mut c, Preset::Void);
+    for (hz, spacing) in [(30, 0.15), (60, 0.10), (120, 0.08), (144, 0.12)] {
+        let mut peaks = Vec::new();
+        for count in 1..=10 {
+            let mut a = Animation::new(72);
+            let mut s = sample(0);
+            let times: Vec<_> = (0..count).map(|i| i as f32 * spacing).collect();
+            let mut prev = 0.0_f32;
+            let mut peak = 0.0_f32;
+            let mut heat = 0.0_f32;
+            let dt = 1. / hz as f32;
+            for i in 1..=hz * 12 {
+                s.stress = pulse_train(&times, i as f32 * dt);
+                let f = a.frame(&m(), &c, s, dt, 1.);
+                let g = f.clock[1];
+                assert!((g - prev).abs() < 4. * dt);
+                if i as f32 * dt < times[count - 1] {
+                    assert!(g >= prev - 0.001);
+                }
+                prev = g;
+                peak = peak.max(g);
+                heat = heat.max(f.shape[3]);
+            }
+            assert_eq!([prev, a.reaction.env, a.reaction.lag], [0.; 3]);
+            if count == 1 {
+                assert!(heat < 0.18);
+            }
+            peaks.push(peak);
+        }
+        eprintln!("{hz} Hz, {spacing} s between presses: {peaks:.3?}");
+        assert!(peaks[..7].windows(2).all(|p| p[1] > p[0] + 0.06));
+        assert!((0.12..0.17).contains(&peaks[0]));
+        assert!((0.52..0.65).contains(&peaks[3]));
+        assert!((0.80..0.95).contains(&peaks[5]));
+        assert!(peaks[6..].iter().all(|&g| g >= 0.97));
+    }
 }
 
 #[test]

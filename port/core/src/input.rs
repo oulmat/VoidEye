@@ -9,6 +9,7 @@ struct Response {
     at: u32,
     energy: f32,
     attack: f32,
+    press_serial: u64,
 }
 impl Response {
     fn advance(&mut self, ms: u32, recovery: f32) {
@@ -22,6 +23,16 @@ impl Response {
         let impulse = (2. - self.energy).clamp(0., 0.245);
         self.energy += impulse;
         self.attack += impulse;
+        self.press_serial = self.press_serial.wrapping_add(1);
+    }
+    fn pulse(&self, ms: u32) -> ClickPulse {
+        ClickPulse {
+            serial: self.press_serial,
+            age_ms: (self.energy > 0.).then(|| ms.wrapping_sub(self.at)),
+        }
+    }
+    fn clear_energy(&mut self) {
+        *self = Self { press_serial: self.press_serial, ..Self::default() };
     }
     fn value(&self, ms: u32, c: &crate::contracts::Config) -> f32 {
         let dt = ms.wrapping_sub(self.at) as f32 * 0.001;
@@ -31,6 +42,12 @@ impl Response {
     }
 }
 
+/// Edges explicitly reported by the host; independent of the saturated stress envelope.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClickPulse {
+    pub serial: u64,
+    pub age_ms: Option<u32>,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub xy: [i32; 2],
@@ -38,6 +55,7 @@ pub struct Sample {
     pub idle: Duration,
     pub known: bool,
     pub stress: f32,
+    pub click_pulse: ClickPulse,
 }
 struct Cursor {
     xy: [i32; 2],
@@ -86,6 +104,7 @@ impl Cursor {
             idle: now.saturating_duration_since(self.last_motion),
             known: self.known,
             stress: 0.,
+            click_pulse: ClickPulse::default(),
         }
     }
 }
@@ -122,7 +141,10 @@ impl Pointer {
     /// Clear transient charge on select/resume. A held button needs a release
     /// before it can fire again. Reacquire position without an artificial spike.
     pub fn reset(&mut self, now: Instant) {
-        *self = Self::new(now);
+        self.cursor = Cursor::new(now);
+        self.start = now;
+        self.down = None;
+        self.response.clear_energy();
     }
     pub fn sample(
         &mut self,
@@ -134,10 +156,10 @@ impl Pointer {
     ) -> Sample {
         if xy.is_none() {
             self.down = None;
-            self.response = Response::default();
+            self.response.clear_energy();
             self.cursor.known = false;
             self.cursor.speed = 0.0;
-            return self.cursor.update(now, None);
+            return Sample { click_pulse: self.response.pulse(0), ..self.cursor.update(now, None) };
         }
         let edge = self.down == Some(false) && left_down;
         self.down = Some(left_down);
@@ -147,12 +169,13 @@ impl Pointer {
             self.cursor.last_motion = now;
         }
         if !c.react_clicks {
-            self.response = Response::default();
+            self.response.clear_energy();
         } else if edge && !suppress_click {
             self.response.press(ms, c.click_recovery);
         }
         Sample {
             stress: self.response.value(ms, c),
+            click_pulse: self.response.pulse(ms),
             ..self.cursor.update(now, xy)
         }
     }
@@ -180,13 +203,24 @@ mod portable_input_tests {
             reference.value(160, &cfg)
         );
         assert!(reference.value(160, &cfg) > 0.);
+        assert_eq!(sample(&mut p, 165, pos, true, false).click_pulse.serial, 1);
         p.reset(start + Duration::from_millis(170));
+        let cleared = sample(&mut p, 170, pos, true, false).click_pulse;
+        assert_eq!((cleared.serial, cleared.age_ms), (1, None));
         assert_eq!(sample(&mut p, 180, pos, true, false).stress, 0.);
         sample(&mut p, 190, pos, false, false);
         sample(&mut p, 200, pos, true, true);
         assert_eq!(sample(&mut p, 230, pos, true, false).stress, 0.);
         assert!(!sample(&mut p, 240, None, false, false).known);
         assert_eq!(sample(&mut p, 270, pos, true, false).stress, 0.);
+        for i in 0..40 {
+            let at = 300 + 5 * i;
+            sample(&mut p, at, pos, false, false);
+            let edge = sample(&mut p, at + 1, pos, true, false).click_pulse;
+            assert_eq!((edge.serial, edge.age_ms), (2+i, Some(0)));
+        }
+        let held = sample(&mut p, 650, pos, true, false).click_pulse;
+        assert_eq!((held.serial, held.age_ms), (41, Some(154)));
     }
 }
 

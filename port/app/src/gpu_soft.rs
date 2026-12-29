@@ -339,6 +339,7 @@ mod tests {
             idle: Duration::ZERO,
             known: true,
             stress: 0.6,
+            click_pulse: Default::default(),
         };
         let (small, scaled) = scaled_input(&m, sample, [384, 216]);
         let a = voideye_core::input::target(sample, &m, [0.5, 0.5]);

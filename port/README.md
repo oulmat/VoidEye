@@ -1,4 +1,4 @@
-# VoidEye portable preview (0.2.0-alpha.2)
+# VoidEye portable preview (0.2.1)
 
 This branch ports the native procedural wallpaper to **Linux and macOS**, with
 the shared Windows 0.2.0 animation and shader source. This is an experimental

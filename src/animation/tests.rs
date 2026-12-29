@@ -21,6 +21,7 @@ pub(super) fn sample(idle: u64) -> Sample {
         idle: Duration::from_secs(idle),
         known: true,
         stress: 0.,
+        click_pulse: crate::input::ClickPulse::default(),
     }
 }
 #[test]
@@ -185,6 +186,7 @@ fn terminal_particles_born_on_eye_and_keep_trajectory_when_gaze_moves() {
     let mut a = Animation::new(77);
     let mut s = sample(0);
     s.stress = 0.65;
+    s.click_pulse = crate::input::ClickPulse { serial: 1, age_ms: Some(0) };
     for _ in 0..10 {
         a.frame(&m(), &c, s, 1. / 60., 1.);
     }
@@ -204,12 +206,13 @@ fn terminal_particles_born_on_eye_and_keep_trajectory_when_gaze_moves() {
     assert!((a.particles_uniform().slots[0][0] - pos0_x).abs() > 0.005);
     // Keep the first cohort through a second burst, even under pressure.
     s.stress = 1.;
-    for _ in 0..60 {
+    for i in 0..60 {
+        if i % 12 == 0 { s.click_pulse.serial += 1; }
         a.frame(&m(), &c, s, 1. / 60., 1.);
     }
     let u = a.particles_uniform();
     assert_eq!(u.birth[0], birth);
-    assert!(u.meta[0] >= 5. * CORRUPTED_PARTICLES as f32 && u.meta[0] <= MAX_PARTICLES as f32);
+    assert!(u.meta[0] >= 3. * CORRUPTED_PARTICLES as f32 && u.meta[0] <= MAX_PARTICLES as f32);
     for i in 0..u.meta[0] as usize {
         let [x, y, ..] = u.slots[i * 2];
         let tx = ((x * 8. + 32.) as usize).min(63);
@@ -242,15 +245,15 @@ fn void_lens_releases_before_plasma_even_with_glitch_disabled() {
         assert!((f.clock[1] - last).abs() < 0.15);
         peak = peak.max(f.clock[1]);
     }
-    assert!(peak > 0.97);
+    assert!((0.11..0.17).contains(&peak));
     assert_eq!(f.clock[1], 0.);
-    assert!(f.shape[3] > 0.25);
+    assert!((0.01..0.13).contains(&f.shape[3]));
     s.stress += 0.2;
     assert!(a.frame(&m(), &c, s, 1. / 60., 1.).clock[1] < 0.08);
     s.stress = 1.;
     for i in 0..90 {
         let g = a.frame(&m(), &c, s, 1. / 60., 1.).clock[1];
-        if i >= 20 {
+        if i >= 32 {
             assert!((0.99..=1.).contains(&g));
         }
     }
@@ -278,10 +281,10 @@ fn void_retrigger_keeps_gaze_and_orbits_continuous_then_clears_on_switch() {
         assert_eq!(&f.motion[..2], &rest.motion[..2]);
         assert!((f.clock[1] - last).abs() < 0.15);
         if i == 27 {
-            assert!((0.25..0.75).contains(&f.clock[1]));
+            assert!((0.03..0.12).contains(&f.clock[1]));
         }
         if i == 43 {
-            assert!(f.clock[1] > 0.95);
+            assert!((0.15..0.30).contains(&f.clock[1]));
         }
         last = f.clock[1];
         let next = a.material3_aux(&c);
@@ -324,7 +327,7 @@ fn void_single_press_timing_is_independent_of_refresh_rate() {
                 release = t;
             }
         }
-        assert!(peak > 0.97 && (0.24..0.39).contains(&peak_time));
+        assert!((0.12..0.17).contains(&peak) && (0.24..0.39).contains(&peak_time));
         assert!((0.79..0.99).contains(&release));
     }
 }
@@ -387,4 +390,91 @@ fn toggles_and_abi() {
         assert_eq!(f.effects[2], 0.);
         assert_eq!(f.clock[1], 0.);
     }
+}
+
+#[test]
+fn terminal_click_edges_retrigger_at_saturation_without_delayed_spawns() {
+    let mut c = Config::default();
+    crate::config::preset(&mut c, Preset::Terminal);
+    c.enable_blink = false;
+    for hz in [30u32, 60, 120, 144] {
+        let mut a = Animation::new(108);
+        let mut s = sample(0);
+        let dt = 1. / hz as f32;
+        // Calm base frame; even when stress becomes saturated, only edges spawn.
+        a.frame(&m(), &c, s, dt, 1.);
+        let born = |a: &Animation| {
+            let u = a.particles_uniform();
+            (0..u.meta[0] as usize).filter(|&i| u.slots[i*2+1][3] == 0.).count()
+        };
+        s.stress = 1.;
+        for i in 0..(hz * 2) {
+            let click = i % (hz / 12).max(1) == 0;
+            if click { s.click_pulse.serial += 1; s.click_pulse.age_ms = Some(0); }
+            a.frame(&m(), &c, s, dt, 1.);
+            assert_eq!(born(&a) > 0, click, "hz={hz}, step={i}");
+            assert!(a.particles_uniform().meta[0] <= MAX_PARTICLES as f32);
+        }
+        // Keep stress high intentionally: no new particles without real edges.
+        for _ in 0..(hz * 3) {
+            a.frame(&m(), &c, s, dt, 1.);
+            assert_eq!(born(&a), 0);
+        }
+        assert_eq!(a.particles_uniform().meta[0], 0.);
+        assert_eq!(a.particles_uniform().meta[2], 2., "bound empty pool must not activate legacy shader");
+        // Recently expired presses are discarded, not replayed.
+        s.click_pulse.serial += 1;
+        s.click_pulse.age_ms = Some(300);
+        a.frame(&m(), &c, s, dt, 1.);
+        assert_eq!(born(&a), 0);
+        s.click_pulse.serial += 1;
+        s.click_pulse.age_ms = Some(0);
+        a.frame(&m(), &c, s, dt, 1.);
+        assert!(born(&a) > 0);
+    }
+}
+
+#[test]
+#[cfg(all(windows, feature = "native-d3d11-test"))]
+#[ignore = "Hardware D3D11: rendered click and empty-pool regression"]
+fn native_terminal_click_sync() {
+    use crate::renderer::Gpu;
+    let mut c = Config::default();
+    crate::config::preset(&mut c, Preset::Terminal);
+    c.enable_blink = false;
+    let mut monitor = m();
+    monitor.width = 640;
+    monitor.height = 360;
+    let mut a = Animation::new(109);
+    let gpu = Gpu::new().expect("hardware D3D11");
+    let mut t = gpu.offscreen_target(monitor.width, monitor.height).unwrap();
+    let mut s = sample(0);
+    s.stress = 1.;
+    let dt = 1. / 60.;
+    let mut f = a.frame(&monitor, &c, s, dt, 1.);
+    for _ in 0..60 { f = a.frame(&monitor, &c, s, dt, 1.); }
+    let look = look_for(&c, 2, Some(&a));
+    let frame_no_edge = f;
+    let empty = a.particles_uniform();
+    assert_eq!(empty.meta[0], 0.);
+    assert_eq!(empty.meta[2], 2.);
+    gpu.set_particles(empty);
+    gpu.draw_with_look(&mut t, &frame_no_edge, &look).unwrap();
+    let bound = gpu.read_rgba(&t).unwrap();
+    gpu.set_particles(&ParticleUniforms::default());
+    gpu.draw_with_look(&mut t, &frame_no_edge, &look).unwrap();
+    let legacy = gpu.read_rgba(&t).unwrap();
+    assert!(bound != legacy, "bound empty pool must suppress legacy synthetic streams");
+    s.click_pulse = crate::input::ClickPulse { serial: 1, age_ms: Some(0) };
+    for _ in 0..24 { f = a.frame(&monitor, &c, s, dt, 1.); }
+    assert!(a.particles_uniform().meta[0] > 0.);
+    let look = look_for(&c, 2, Some(&a));
+    gpu.set_particles(a.particles_uniform());
+    gpu.draw_with_look(&mut t, &f, &look).unwrap();
+    let flying = gpu.read_rgba(&t).unwrap();
+    let mut no_particles = ParticleUniforms::default();
+    no_particles.meta[2] = 2.;
+    gpu.set_particles(&no_particles);
+    gpu.draw_with_look(&mut t, &f, &look).unwrap();
+    assert!(flying != gpu.read_rgba(&t).unwrap(), "actual clicked digits must be visible");
 }

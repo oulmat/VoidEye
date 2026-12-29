@@ -1140,7 +1140,8 @@ float3 terminalEjectFX(float2 sv,float2 q) {
     float2 screenUV=sv/max(screen.xy,float2(1.,1.));
     float edgePad=min(min(screenUV.x,1.-screenUV.x),min(screenUV.y,1.-screenUV.y));
     float edgeDim=smoothstep(.0,.06,edgePad);
-    [branch] if(particleMeta.z==2. && particleMeta.x>.5) {
+    [branch] if(particleMeta.z==2.) {
+        if(particleMeta.x<=.5) return 0.;
         if(any(p<particleBounds.xy) || any(p>particleBounds.zw)) return 0.;
         float px=1./max(2.,.56*min(screen.x,screen.y)*eye.z);
         uint corner;
@@ -2488,7 +2489,7 @@ float4 PSMain(float4 sv:SV_Position):SV_Target {
     float corruptBurstFade=corruptBurst ? smoothstep(.04,.14,max(shape.w,max(clock.y,particleMeta.y))) : 0.;
     float corruptOutPower=corruptBurst ? saturate(effects.z)*saturate(max(shape.w*1.12,max(clock.y*1.25,particleMeta.y)))*lerp(.35,1.,corruptBurstFade)
                                        : (corruptOn ? saturate(effects.z)*saturate(.28+clock.y*1.1+shape.w) : 0.);
-    bool termEjectOn=(particleMeta.z==2. && particleMeta.x>.5) ||
+    bool termEjectOn=particleMeta.z==2. ? particleMeta.x>.5 :
                      ((shape.w>.015 || material3.w>.015) && eye.w>.08);
     // Void's local tide extends beyond the normal eye box during a click.
     if(preset==3) {

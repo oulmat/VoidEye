@@ -328,7 +328,7 @@ impl Animation {
             ],
         };
         self.particles.step(
-            shaped, c, &frame, self.reaction.lag, glitch, living, awake, dt, &mut self.rng,
+            shaped, c, &frame, self.reaction.lag, glitch, living, awake, dt, input.click_pulse, &mut self.rng,
         );
         frame
     }

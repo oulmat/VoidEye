@@ -1,7 +1,6 @@
-//! Replay the release-polish/design_review fixed 12 s scenario. Unchanged goldens
-//! originated in the native v0.1.1 Windows run; Void/Abyss were refreshed by the
-//! native Windows examples/design_review.rs --dry-run (source 244009e) after
-//! their intentional motion update. Tests CPU animation, not pixel or desktop parity.
+//! Replay the 12 s native design_review scenario. Original fixtures were taken on Windows.
+//! Void and Terminal were refreshed using the Windows native dry-run following the
+//! 0.2.1 buildup and edge-emission changes. This tests CPU animation, not rendered pixels.
 use super::*;
 use crate::{
     animation::{look_for, Animation},
@@ -102,6 +101,7 @@ fn replay(builtin: Option<Design>, golden: &str, id: &str) {
         }
         let sample = Sample {
             stress: response.value(ms, &c),
+            click_pulse: response.pulse(ms),
             ..cursor.update(now, Some(cursor_xy(t, dur_f)))
         };
         let frame = anim.frame(&monitor, &c, sample, 1. / STEP as f32, 1.);

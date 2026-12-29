@@ -235,6 +235,7 @@ impl Output {
             known: false,
             speed: 0.,
             stress: 0.,
+            click_pulse: Default::default(),
             idle: Duration::ZERO,
         };
         let dt = now

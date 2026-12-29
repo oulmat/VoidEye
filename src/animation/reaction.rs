@@ -30,7 +30,7 @@ impl ShapedDesign {
         match self {
             Self::Rubric => (4.2, 0.52, 0.14, 0.42, 0.48, 0.22, 0.72, 0.0, 0.0),
             Self::Lacuna => (4.4, 0.50, 0.17, 0.58, 0.52, 0.32, 0.85, 0.25, 0.55),
-            Self::Void => (4.2, 0.52, 0.16, 0.40, 0.56, 0.28, 0.96, 1.15, 1.45),
+            Self::Void => (0.63, 1.0, 0.16, 0.36, 0.56, 0.28, 0.96, 1.15, 1.45),
             Self::Abyss => (4.3, 0.50, 0.15, 0.42, 0.52, 0.34, 1.05, 0.95, 1.15),
             Self::Terminal => (3.8, 0.55, 0.10, 0.35, 0.65, 0.18, 1.50, 0.0, 0.0),
             Self::Corrupted => (4.0, 0.52, 0.08, 0.30, 0.52, 0.18, 0.92, 0.0, 0.0),
@@ -280,6 +280,7 @@ pub(super) struct ReactionState {
     spin_drive: f32,
     last_raw: f32,
     pub(super) gravity: Spring,
+    void_charge: f32,
     pub(super) abyss: AbyssFall,
 }
 impl ReactionState {
@@ -319,28 +320,36 @@ impl ReactionState {
             k.params();
         let rec = recovery.clamp(0.25, 3.0);
         let raw = raw_stress.clamp(0., 1.);
-        let driven = (raw * gain).powf(gamma).clamp(0., 1.) * awake;
-        let pulse = raw > self.last_raw + 0.012 || (driven > 0.22 && raw > self.last_raw + 0.004);
-        if pulse {
-            self.hold = self.hold.max(hold_s);
-            if k == ShapedDesign::Rubric {
-                // Smoothly accelerate high-speed spin on every click without resetting angle
-                self.spin_drive = (self.spin_drive + 3.6).min(8.5);
-            }
-        }
-        if k == ShapedDesign::Void {
-            // Saturation hides individual edges. Extend the pull without restarting
-            // the orbit or discarding velocity on a second click during release.
-            if raw >= 0.999 {
+        let driven = if k == ShapedDesign::Void {
+            // Subtract the natural decay of input::Response. A press contributes
+            // about .23 across its attack frames, even on top of a fading train.
+            let added = raw - self.last_raw * (-dt * rec / 0.64).exp();
+            if added > 0.001 + dt * 0.08 || raw >= 0.999 {
+                // At the input ceiling individual edges merge into a plateau.
+                let sustain = if raw >= 0.999 { 0.56 * dt } else { 0. };
+                self.void_charge = (self.void_charge + gain * added.max(0.) + sustain).min(1.);
                 self.hold = hold_s;
             }
-            if self.hold > hold_s - 0.26 {
-                self.gravity.step(1., 19., 0.90, dt);
+            if self.hold > hold_s - 0.23 {
+                self.gravity.step(self.void_charge * awake, 19., 0.90, dt);
             } else {
                 self.gravity.step(0., 7.6 * rec.sqrt(), 0.82, dt);
                 if self.gravity.p <= 0. {
                     self.gravity = Spring::default();
                 }
+                // A new press builds on the remaining pull without resetting velocity.
+                self.void_charge = self.gravity.p;
+            }
+            self.void_charge * awake
+        } else {
+            (raw * gain).powf(gamma).clamp(0., 1.) * awake
+        };
+        let pulse = raw > self.last_raw + 0.012 || (driven > 0.22 && raw > self.last_raw + 0.004);
+        if pulse && k != ShapedDesign::Void {
+            self.hold = self.hold.max(hold_s);
+            if k == ShapedDesign::Rubric {
+                // Smoothly accelerate high-speed spin on every click without resetting angle
+                self.spin_drive = (self.spin_drive + 3.6).min(8.5);
             }
         }
         self.last_raw = raw;
