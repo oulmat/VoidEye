@@ -20,6 +20,7 @@ struct Response {
     at: u32,
     energy: f32,
     attack: f32,
+    press_serial: u64,
 }
 impl Response {
     fn advance(&mut self, ms: u32, recovery: f32) {
@@ -33,6 +34,17 @@ impl Response {
         let impulse = (2. - self.energy).clamp(0., 0.245);
         self.energy += impulse;
         self.attack += impulse;
+        self.press_serial = self.press_serial.wrapping_add(1);
+    }
+    fn pulse(&self, ms: u32) -> ClickPulse {
+        ClickPulse {
+            serial: self.press_serial,
+            age_ms: (self.energy > 0.).then(|| ms.wrapping_sub(self.at)),
+        }
+    }
+    fn clear_energy(&mut self) {
+        let serial = self.press_serial;
+        *self = Self { press_serial: serial, ..Self::default() };
     }
     fn value(&self, ms: u32, c: &crate::contracts::Config) -> f32 {
         let dt = ms.wrapping_sub(self.at) as f32 * 0.001;
@@ -40,6 +52,12 @@ impl Response {
             * c.click_sensitivity)
             .clamp(0., 1.)
     }
+}
+/// Native left-down edges are independent of stress and persist across render skips.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClickPulse {
+    pub serial: u64,
+    pub age_ms: Option<u32>,
 }
 /// RIDEV_INPUTSINK only. Never suppress legacy input or register for the keyboard.
 #[derive(Default)]
@@ -88,7 +106,7 @@ fn desktop_click(settings_hwnd: HWND) -> bool {
 }
 impl Clicks {
     pub fn reset(&mut self) {
-        self.response = Response::default();
+        self.response.clear_energy();
         self.fresh = false;
         self.idle_activity = false;
     }
@@ -163,6 +181,9 @@ impl Clicks {
     pub fn receive(&mut self, l: LPARAM) {
         self.receive_filtered(l, HWND::default());
     }
+    pub fn pulse(&self) -> ClickPulse {
+        self.response.pulse(unsafe { GetTickCount64() } as u32)
+    }
     pub fn sample(&mut self, c: &crate::contracts::Config) -> (bool, f32) {
         if !self.enabled || self.failed {
             return (false, 0.);
@@ -172,7 +193,7 @@ impl Clicks {
         } else {
             // Observation for inactivity is not an implicit re-enable of the
             // real click effect; discard energy while the latter is disabled.
-            self.response = Response::default();
+            self.response.clear_energy();
             0.
         };
         let left = std::mem::take(&mut self.fresh);
@@ -194,6 +215,7 @@ pub struct Sample {
     pub idle: Duration,
     pub known: bool,
     pub stress: f32,
+    pub click_pulse: ClickPulse,
 }
 pub struct Cursor {
     xy: [i32; 2],
@@ -212,7 +234,7 @@ impl Cursor {
             speed: 0.,
         }
     }
-    pub fn poll(&mut self, now: Instant, click: (bool, f32)) -> Sample {
+    pub fn poll(&mut self, now: Instant, click: (bool, f32, ClickPulse)) -> Sample {
         if click.0 {
             self.last_motion = now;
         }
@@ -224,6 +246,7 @@ impl Cursor {
         };
         Sample {
             stress: click.1,
+            click_pulse: click.2,
             ..self.update(now, pos)
         }
     }
@@ -257,6 +280,7 @@ impl Cursor {
             idle: now.saturating_duration_since(self.last_motion),
             known: self.known,
             stress: 0.,
+            click_pulse: ClickPulse::default(),
         }
     }
 }
@@ -336,6 +360,28 @@ mod tests {
         clicks.enable(HWND::default(), false, 1.).unwrap();
         assert_eq!(clicks.response.energy, 0.);
         assert!(!clicks.fresh);
+    }
+    #[test]
+    fn press_serial_tracks_even_saturated_edges_and_discards_reset_age() {
+        let mut clicks = Clicks::default();
+        clicks.enabled = true;
+        clicks.recovery = 1.;
+        for i in 0..40 {
+            clicks.buttons(1, 100 + i * 5);
+        }
+        let p = clicks.response.pulse(300);
+        assert_eq!(p.serial, 40);
+        assert_eq!(p.age_ms, Some(5));
+        clicks.buttons_with_filter(1, 301, true);
+        clicks.buttons(2, 302);
+        assert_eq!(clicks.response.pulse(302).serial, 40);
+        clicks.reset();
+        assert_eq!(clicks.response.pulse(302).serial, 40);
+        assert_eq!(clicks.response.pulse(302).age_ms, None);
+        clicks.buttons(1, 303);
+        assert_eq!(clicks.response.pulse(303).serial, 41);
+        assert_eq!(clicks.response.pulse(303).age_ms, Some(0));
+        clicks.enabled = false;
     }
     #[test]
     fn click_train_is_time_based_and_recovers() {
@@ -424,6 +470,7 @@ mod tests {
                 idle: Duration::ZERO,
                 known: true,
                 stress,
+                click_pulse: envelope.pulse(time),
             };
             let f = anim.frame(&m, &c, input, 1. / 120., 1.);
             if [108, 130, 154, 178, 202, 226, 250, 283, 333, 425, 506, 600].contains(&step) {
@@ -462,6 +509,7 @@ mod tests {
             idle: Duration::ZERO,
             known: true,
             stress: 0.,
+            click_pulse: ClickPulse::default(),
         };
         assert_eq!(target(s, &m, [0.5; 2]), [0., 0.]);
         s.xy = [6000, -3000];

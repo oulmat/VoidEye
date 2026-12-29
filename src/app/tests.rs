@@ -114,7 +114,9 @@ fn native_catalog_focus_and_refresh() {
     });
     let mut ui = Ui::isolated(&c, &monitors);
     ui.click_sample(true, &c).unwrap();
-    assert_eq!(ui.click_sample(false, &c).unwrap(), (false, 0.));
+    let click = ui.click_sample(false, &c).unwrap();
+    assert_eq!((click.0, click.1), (false, 0.));
+    assert!(click.2.age_ms.is_none());
     let mut perf = PerformanceController::new();
     perf.sync_monitors(&monitors);
     let mut gpu = Some(Gpu::new().unwrap());
@@ -125,6 +127,8 @@ fn native_catalog_focus_and_refresh() {
             anim: Animation::new(1),
             last: None,
             edited: None,
+            repaint_pending: true,
+            occlusion_repaint_sent: false,
             target: gpu
                 .as_ref()
                 .unwrap()
@@ -161,9 +165,11 @@ fn native_catalog_focus_and_refresh() {
         perf.poll(now, true, false);
         for l in &mut layers {
             l.edited = Some(now);
+            l.repaint_pending = true;
         }
         render_layers(
             &mut layers,
+            &[],
             &mut perf,
             gpu.as_ref(),
             now,
@@ -177,6 +183,7 @@ fn native_catalog_focus_and_refresh() {
         )
         .unwrap();
         assert_eq!(records.len(), 2);
+        assert!(layers.iter().all(|l| !l.repaint_pending));
         records.clear();
         assert_eq!(unsafe { GetFocus() }, focus);
         let frames = layers
@@ -189,9 +196,11 @@ fn native_catalog_focus_and_refresh() {
         perf.request_refresh();
         for l in &mut layers {
             l.edited = Some(now);
+            l.repaint_pending = true;
         }
         render_layers(
             &mut layers,
+            &[],
             &mut perf,
             gpu.as_ref(),
             now,
@@ -208,7 +217,7 @@ fn native_catalog_focus_and_refresh() {
             records.is_empty()
                 && layers
                     .iter()
-                    .all(|l| l.last.is_none() && l.edited.is_some())
+                    .all(|l| l.last.is_none() && l.edited.is_some() && l.repaint_pending)
         );
     }
 }
@@ -315,4 +324,15 @@ fn millisecond_wait_ceil() {
     let n = Instant::now();
     assert_eq!(ms_until(n + Duration::from_micros(1100), n), 2);
     assert_eq!(ms_until(n, n), 0);
+}
+
+#[test]
+fn desktop_edit_requires_real_present() {
+    use super::surfaces::present_completed;
+    use windows::Win32::{
+        Foundation::DXGI_STATUS_OCCLUDED, Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING,
+    };
+    assert!(present_completed(windows::core::HRESULT(0)));
+    assert!(!present_completed(DXGI_STATUS_OCCLUDED));
+    assert!(!present_completed(DXGI_ERROR_WAS_STILL_DRAWING));
 }

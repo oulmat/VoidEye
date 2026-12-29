@@ -384,6 +384,39 @@ pub struct Surface {
     pub hwnd: isize,
     shell: Option<Shell>,
 }
+impl Surface {
+    /// Notify the compositor and the validated desktop host on a new eye,
+    /// after a real Present or once to wake an occluded surface. Never move, raise, activate or restart Explorer.
+    pub(crate) fn repaint_after_present(&self) {
+        unsafe {
+            let h = wh(self.hwnd);
+            let Some(shell) = self.shell else {
+                return;
+            }; // preview uses normal DXGI composition
+            if pid(h) != GetCurrentProcessId()
+                || !class_eq(h, "VoidEye.DesktopSurface.1")
+                || !shell.valid(h)
+                || pid(shell.parent) != shell.proc_id
+            {
+                return;
+            }
+            // Asynchronous invalidation only: do not call UPDATENOW/ERASENOW
+            // on Explorer's thread. No erase, no focus or Z-order changes.
+            let _ = RedrawWindow(
+                Some(h),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_NOCHILDREN,
+            );
+            let _ = RedrawWindow(
+                Some(shell.parent),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {

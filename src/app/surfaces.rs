@@ -33,6 +33,8 @@ pub(super) struct Layer {
     pub(super) anim: Animation,
     pub(super) last: Option<Instant>,
     pub(super) edited: Option<Instant>,
+    pub(super) repaint_pending: bool,
+    pub(super) occlusion_repaint_sent: bool,
 }
 fn selected(monitors: &[MonitorInfo], c: &Config, preview: bool) -> Vec<MonitorInfo> {
     let mut list = monitors
@@ -80,6 +82,8 @@ fn init_layers(
             monitor: m.clone(),
             last: None,
             edited: None,
+            repaint_pending: !preview,
+            occlusion_repaint_sent: false,
         });
     }
     *layers = new_layers;
@@ -151,8 +155,14 @@ impl Runtime {
     }
 }
 
+/// DXGI_STATUS_OCCLUDED is a positive HRESULT but did not display a frame.
+pub(super) fn present_completed(hr: windows::core::HRESULT) -> bool {
+    hr.0 == 0
+}
+
 pub(super) fn render_layers(
     layers: &mut [Layer],
+    surfaces: &[desktop::Surface],
     perf: &mut PerformanceController,
     gpu: Option<&Gpu>,
     now: Instant,
@@ -184,6 +194,7 @@ pub(super) fn render_layers(
                 idle: Duration::ZERO,
                 known: false,
                 stress: 0.,
+                click_pulse: crate::input::ClickPulse::default(),
             });
             let begin = Instant::now();
             let dt = l
@@ -195,14 +206,35 @@ pub(super) fn render_layers(
             let gpu_ref = gpu.ok_or("Missing device")?;
             gpu_ref.set_particles(l.anim.particles_uniform());
             match gpu_ref.submit_with_look(&mut l.target, &frame, &look) {
-                Ok(hr) if hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => {
-                    if l.edited.is_some_and(|t| {
-                        now.saturating_duration_since(t) < Duration::from_millis(200)
-                    }) {
+                Ok(hr) if !present_completed(hr) => {
+                    // A stale layered desktop may stay occluded until Explorer
+                    // receives an invalidation. Break that cycle once, without
+                    // counting the occluded frame as presented or polling forever.
+                    let first_occluded = hr == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+                        && l.repaint_pending
+                        && !l.occlusion_repaint_sent;
+                    if first_occluded {
+                        if let Some(s) = surfaces.iter().find(|s| s.monitor.id == l.monitor.id) {
+                            s.repaint_after_present();
+                        }
+                        l.occlusion_repaint_sent = true;
+                    }
+                    if first_occluded
+                        || l.edited.is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_millis(200)
+                        })
+                    {
                         perf.retry_present(&l.monitor, now);
                     }
                 }
                 Ok(hr) => {
+                    if l.repaint_pending {
+                        if let Some(s) = surfaces.iter().find(|s| s.monitor.id == l.monitor.id) {
+                            s.repaint_after_present();
+                        }
+                        l.repaint_pending = false;
+                        l.occlusion_repaint_sent = false;
+                    }
                     if let Some(at) = l.edited.take() {
                         if report && presentations.len() < 512 {
                             presentations.push(serde_json::json!({

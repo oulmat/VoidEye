@@ -439,14 +439,15 @@ impl Ui {
     pub fn reset_clicks(&self) {
         self.state.clicks.borrow_mut().reset();
     }
-    pub fn click_sample(&self, on: bool, c: &Config) -> Result<(bool, f32), String> {
+    pub fn click_sample(&self, on: bool, c: &Config) -> Result<(bool, f32, crate::input::ClickPulse), String> {
         let mut clicks = self.state.clicks.borrow_mut();
         clicks.enable(
             self.hwnd,
             on && (c.react_clicks || c.spontaneous_anger_enabled()),
             c.click_recovery,
         )?;
-        Ok(clicks.sample(c))
+        let (activity, stress) = clicks.sample(c);
+        Ok((activity, stress, clicks.pulse()))
     }
     pub fn foreground(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd }

@@ -386,6 +386,7 @@ pub struct Gpu {
     look_cb: ID3D11Buffer,
     particle_cb: ID3D11Buffer,
     last_particle_active: Cell<bool>,
+    last_particle_tag: Cell<u32>,
     last_look: Cell<Option<[[u32; 4]; 5]>>,
     rs: ID3D11RasterizerState,
 }
@@ -499,6 +500,7 @@ impl Gpu {
                 look_cb,
                 particle_cb,
                 last_particle_active: Cell::new(true),
+                last_particle_tag: Cell::new(0),
                 last_look: Cell::new(None),
                 rs: need(rs, "rs")?,
             };
@@ -652,7 +654,9 @@ impl Gpu {
     }
     pub fn set_particles(&self, p: &ParticleUniforms) {
         let active = p.meta[0] > 0.5;
-        if active || self.last_particle_active.get() {
+        let tag = p.meta[2].to_bits();
+        // Bound-but-empty Terminal is distinct from an unbound legacy preview.
+        if active || self.last_particle_active.get() || self.last_particle_tag.get() != tag {
             unsafe {
                 self.ctx.UpdateSubresource(
                     &self.particle_cb,
@@ -664,6 +668,7 @@ impl Gpu {
                 );
             }
             self.last_particle_active.set(active);
+            self.last_particle_tag.set(tag);
         }
     }
     pub fn draw(&self, t: &mut Target, f: &FrameUniforms) -> R<()> {
