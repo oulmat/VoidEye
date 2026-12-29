@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 const src = await fs.readFile(new URL('./voideye@oulmat.github.io/wire.js', import.meta.url));
-const {request, response, geometry, local, RESPONSE} =
+const {request, response, geometry, local, gaze, RESPONSE} =
     await import('data:text/javascript;base64,' + src.toString('base64'));
 
 const left = {x: -1280, y: 120, width: 1280, height: 720, geometry_scale: 1.5};
@@ -9,6 +9,9 @@ const right = {x: 0, y: 0, width: 1920, height: 1080, geometry_scale: 2};
 assert.deepEqual(local(left, -1, 839), [1918, 1078]);
 assert.equal(local(left, 0, 120), null);
 assert.deepEqual(local(right, 320, 100), [640, 200]);
+assert.deepEqual(gaze(left, 320, 320), [1919, 300]);
+assert.deepEqual(gaze(right, -120, 320), [0, 640]);
+assert.equal(gaze(left, NaN, 0), null);
 const outputs = [
     {...geometry(left), id: 'DP-1', point: [1919, 1079], click: true, fullscreen: false},
     {...geometry(right), id: 'DP-2', point: null, click: false, fullscreen: true},

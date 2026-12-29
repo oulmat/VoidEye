@@ -7,13 +7,13 @@ import St from 'gi://St';
 import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {CAPACITY, RESPONSE, geometry, local, request, response} from './wire.js';
-import {isWaylandSession, uploader} from './compat.js';
+import {CAPACITY, RESPONSE, geometry, local, gaze, request, response} from './wire.js';
+import {isWaylandSession, uploader, recoverStaleSocket} from './compat.js';
 
 const PRI = GLib.PRIORITY_DEFAULT;
 const noFollow = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS;
 const closed = GLib.IOCondition.HUP | GLib.IOCondition.ERR | GLib.IOCondition.NVAL;
-const endpointName = 'voideye-gnome-v3.sock';
+const endpointName = 'voideye-gnome-v4.sock';
 
 function readChunk(input, n, cancel) {
     return new Promise((resolve, reject) => input.read_bytes_async(n, PRI, cancel,
@@ -51,7 +51,11 @@ function exposed(group, x, y) {
         return false;
     const hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
     // Desktop windows can belong to file managers. Never treat them as empty space.
-    return hit instanceof Meta.BackgroundActor && hit.get_parent() === group;
+    for (let actor = hit; actor && actor !== group; actor = actor.get_parent()) {
+        if (actor instanceof Meta.BackgroundActor && actor.get_parent() === group)
+            return true;
+    }
+    return false;
 }
 
 function close(connection) {
@@ -115,8 +119,17 @@ export default class VoidEyeExtension extends Extension {
             const path=GLib.build_filenamev([dir,endpointName]);
             const service=this._service=new Gio.SocketService();
             const file=Gio.File.new_for_path(path);
-            // Do not unlink on EADDRINUSE: another session may own that socket.
-            service.add_address(Gio.UnixSocketAddress.new(path), Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, null);
+            const address = Gio.UnixSocketAddress.new(path);
+            const bind = () => service.add_address(address, Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, null);
+            try {
+                bind();
+            } catch (e) {
+                // Only recover this private socket after a positive connection-refused probe.
+                if (!e.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.ADDRESS_IN_USE)) throw e;
+                if (!recoverStaleSocket(Gio, file, Gio.File.new_for_path(dir), address,
+                    Gio.Credentials.new().get_unix_user())) throw e;
+                bind();
+            }
             this._file=file;
             this._inode=file.query_info('unix::inode',noFollow,null).get_attribute_uint64('unix::inode');
             this._incoming=service.connect('incoming', (_service,conn) => {
@@ -137,20 +150,13 @@ export default class VoidEyeExtension extends Extension {
                 return true;
             });
             this._upload = uploader(St, Clutter, Cogl, global.stage);
-            const group = Main.layoutManager._backgroundGroup;
             this._listen(Main.layoutManager, 'monitors-changed', () => this._refresh());
             this._listen(Main.sessionMode, 'updated', () => {
                 if (this._client)
                     this._client.press = null;
             });
-            this._listen(group, 'button-press-event', (_actor, event) => {
-                if (this._client && event.get_button() === 1) {
-                    const [x, y] = event.get_coords();
-                    if (exposed(group, x, y))
-                        this._client.press = [x, y];
-                }
-                return Clutter.EVENT_PROPAGATE;
-            });
+            // Capture before GNOME's background gestures consume the press.
+            this._listen(global.stage, 'captured-event', (_actor, event) => this._capturePress(event));
             this._refresh();
             this._workspaceBackgrounds();
             service.start();
@@ -275,17 +281,28 @@ export default class VoidEyeExtension extends Extension {
         });
     }
 
+    _capturePress(event) {
+        if (this._client && event.type() === Clutter.EventType.BUTTON_PRESS && event.get_button() === 1) {
+            const group = Main.layoutManager._backgroundGroup;
+            const [x, y] = event.get_coords();
+            if (exposed(group, x, y))
+                this._client.press = [x, y];
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
     _samples(c, monitors, paused) {
         const group = Main.layoutManager._backgroundGroup;
         const [x, y] = global.get_pointer();
-        const visible = exposed(group, x, y);
         const press = c.press;
         c.press = null;
+        const desktopInput = !paused && !locked() && !Main.overview.visible && !(Main.modalCount > 0);
+        const tapPoint = desktopInput && press && exposed(group, ...press) ? press : null;
         return monitors.map(m => {
             const fullscreen = Boolean(m.inFullscreen);
-            const interactive = !paused && !fullscreen && visible;
-            const tap = interactive && press && local(m, ...press);
-            const point = interactive ? tap || local(m, x, y) : null;
+            const interactive = desktopInput && !fullscreen;
+            const tap = interactive && tapPoint && local(m, ...tapPoint);
+            const point = interactive ? tap || gaze(m, x, y) : null;
             return {...geometry(m), id: this._names.get(m.index) ?? '',
                 point, click: Boolean(tap), fullscreen};
         });

@@ -3,7 +3,7 @@
 use std::path::Path;
 const UUID: &str = "voideye@oulmat.github.io";
 const BUNDLE: &str = "voideye@oulmat.github.io.shell-extension.zip";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Ready,
@@ -68,6 +68,14 @@ where
     }
     if info_text.as_deref().and_then(version) != Some(VERSION) {
         return Ok(Outcome::Relogin);
+    }
+    // Setup is called only when the expected endpoint is unavailable.
+    // Recover a known current extension left active/ERROR without a listener.
+    if info_text
+        .as_deref()
+        .is_some_and(|s| active(s) || s.lines().any(|l| l.trim() == "State: ERROR"))
+    {
+        call(&[OsStr::new("disable"), OsStr::new(UUID)])?;
     }
     call(&enable)?;
     Ok(Outcome::Ready)
@@ -264,10 +272,10 @@ mod tests {
                 if calls == 1 {
                     Err("Failed to connect to GNOME Shell".into())
                 } else {
-                    Ok(Some("Version: 3".into()))
+                    Ok(Some("Version: 4".into()))
                 }
             }),
-            Ok(Some("Version: 3".into()))
+            Ok(Some("Version: 4".into()))
         );
         assert_eq!(calls, 2);
         let _ = inspect_with(|| {
@@ -281,29 +289,29 @@ mod tests {
         for v in 45..=51 {
             let (r, c) = simulated(
                 &format!("GNOME Shell {v}.2"),
-                Some(3),
-                &[Some("Version: 3"), Some("")],
+                Some(4),
+                &[Some("Version: 4"), Some("")],
             );
             assert_eq!(r, Ok(Outcome::Ready));
             assert_eq!(c[1][0], "enable");
         }
         assert!(simulated("GNOME Shell 52.0", None, &[]).0.is_err());
-        assert!(active("Version: 3\n State: ACTIVE"));
-        assert!(active("Version: 3\n State: ENABLED"));
+        assert!(active("Version: 4\n State: ACTIVE"));
+        assert!(active("Version: 4\n State: ENABLED"));
         for state in ["DISABLED", "INACTIVE", "OUT OF DATE", "ERROR"] {
-            assert!(!active(&format!("Version: 3\n State: {state}")));
+            assert!(!active(&format!("Version: 4\n State: {state}")));
         }
     }
     #[test]
-    fn upgrade_once_even_if_shell_caches_v2() {
+    fn upgrade_once_even_if_shell_caches_v3() {
         let (r, c) = simulated(
             "GNOME Shell 51.2",
-            Some(2),
-            &[Some("Version: 2"), Some(""), Some("Version: 2")],
+            Some(3),
+            &[Some("Version: 3"), Some(""), Some("Version: 3")],
         );
         assert_eq!(r, Ok(Outcome::Relogin));
         assert_eq!(c[1][..2], ["install", "--force"]);
-        let (r, c) = simulated("GNOME Shell 51.2", Some(3), &[Some("Version: 2")]);
+        let (r, c) = simulated("GNOME Shell 51.2", Some(4), &[Some("Version: 3")]);
         assert_eq!(r, Ok(Outcome::Relogin));
         assert_eq!(c.len(), 1);
     }
@@ -312,7 +320,7 @@ mod tests {
         let (r, c) = simulated(
             "GNOME Shell 51.2",
             None,
-            &[None, Some(""), Some("Version: 3"), Some("")],
+            &[None, Some(""), Some("Version: 4"), Some("")],
         );
         assert_eq!(r, Ok(Outcome::Ready));
         assert_eq!(c[1], ["install", BUNDLE]);
@@ -323,12 +331,23 @@ mod tests {
         );
     }
     #[test]
+    fn stale_current_extension_is_reenabled() {
+        let (r, c) = simulated(
+            "GNOME Shell 51.2",
+            Some(4),
+            &[Some("Version: 4\nState: ERROR"), Some(""), Some("")],
+        );
+        assert_eq!(r, Ok(Outcome::Ready));
+        assert_eq!(c[1][0], "disable");
+        assert_eq!(c[2][0], "enable");
+    }
+    #[test]
     fn no_downgrade_or_unknown_overwrite() {
-        for info in ["Version: 4", "garbage"] {
-            assert!(simulated("GNOME Shell 51.2", Some(2), &[Some(info)])
+        for info in ["Version: 5", "garbage"] {
+            assert!(simulated("GNOME Shell 51.2", Some(3), &[Some(info)])
                 .0
                 .is_err());
         }
-        assert!(simulated("GNOME Shell 51.2", Some(4), &[None]).0.is_err());
+        assert!(simulated("GNOME Shell 51.2", Some(5), &[None]).0.is_err());
     }
 }

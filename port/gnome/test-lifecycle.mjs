@@ -31,7 +31,7 @@ const GLib = {IOCondition: {}, Source: {remove() {}}, timeout_add: () => 1,
     get_monotonic_time: () => now += 1000};
 const mocks = {...wire, Main, GLib, global, console: {log() {}}, Extension: class {},
     Gio: {FileQueryInfoFlags: {}}, Meta: {BackgroundActor: Base},
-    Clutter: {Actor, PickMode: {}, ContentGravity: {}},
+    Clutter: {Actor, PickMode: {}, ContentGravity: {}, EventType: {BUTTON_PRESS: 1}, EVENT_PROPAGATE: false},
     St: {ImageContent: {new_with_preferred_size: () => ({})}}};
 const Bridge = Function(...Object.keys(mocks), source)(...Object.values(mocks));
 const bridge = new Bridge();
@@ -62,9 +62,13 @@ let uploads = 0;
 Object.assign(bridge, {_client: c, _layout: 1, _screens: new Map(), _mirrors: new Set(),
     _names: new Map(), _schedule() {}, _upload() { uploads++; }});
 const tick = () => bridge._tick(c);
-c.press = [-1, 150];
+const press = {type: () => 1, get_button: () => 1, get_coords: () => [-1, 150]};
+assert.equal(bridge._capturePress(press), false);
 await tick();
 assert.equal(sent[16], 1);
+assert.equal(sent[96], 0);
+assert.equal(Buffer.from(sent).readInt16LE(92), 0);
+assert.equal(c.press, null);
 const [a, b] = group.children;
 assert.equal(a.reactive, false);
 assert.deepEqual(a.size, [1280, 720]);
@@ -87,9 +91,14 @@ mirror.actor.destroy();
 for (const mode of ['modal', 'overview', 'application']) {
     Main.modalCount = Number(mode === 'modal');
     Main.overview.visible = mode === 'overview';
-    hit = mode === 'application' ? new Actor() : new Base();
+    hit = mode === 'application' ? {get_parent: () => null} : new Base();
+    bridge._capturePress(press);
     await tick();
-    assert.deepEqual([...sent.slice(12, 17)], [255, 255, 255, 255, 0]);
+    if (mode === 'application') {
+        assert.equal(sent[16], 0);
+        assert.equal(Buffer.from(sent).readInt16LE(12), 1918);
+        assert.equal(Buffer.from(sent).readInt16LE(92), 0);
+    } else assert.deepEqual([...sent.slice(12, 17)], [255, 255, 255, 255, 0]);
     assert.deepEqual(group.children, [a, b]);
 }
 states = [1, 1];

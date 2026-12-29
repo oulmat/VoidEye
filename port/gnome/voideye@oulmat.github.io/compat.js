@@ -23,3 +23,36 @@ export function uploader(St, Clutter, Cogl, stage) {
             throw new Error('GNOME texture upload failed');
     };
 }
+
+// Called once, only after this extension's own bind reports ADDRESS_IN_USE.
+// A live listener, a pending non-blocking connect, a replacement inode, and
+// all other ambiguous errors fail closed. No unrelated files are removed.
+export function recoverStaleSocket(Gio, file, directory, address, uid) {
+    const attrs = 'unix::uid,unix::mode,unix::device,unix::inode';
+    const inspect = f => f.query_info(attrs, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    const identity = i => [i.get_attribute_as_string('unix::device'), i.get_attribute_as_string('unix::inode')];
+    const same = (a,b) => identity(a).every((v,i) => v && v === identity(b)[i]);
+    const owned = (i,type) => i.get_attribute_uint32('unix::uid') === uid &&
+        (i.get_attribute_uint32('unix::mode') & 0o170000) === type;
+    const privateDir = i => owned(i, 0o040000) && !(i.get_attribute_uint32('unix::mode') & 0o077);
+    try {
+        const beforeDir = inspect(directory), before = inspect(file);
+        if (!privateDir(beforeDir) || !owned(before, 0o140000)) return false;
+        let refused = false;
+        const probe = Gio.Socket.new(Gio.SocketFamily.UNIX, Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT);
+        try {
+            probe.set_blocking(false);
+            probe.connect(address, null);
+        } catch (e) {
+            refused = Boolean(e.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.CONNECTION_REFUSED));
+        } finally {
+            try { probe.close(); } catch (_) { /* closed */ }
+        }
+        if (!refused) return false;
+        const afterDir = inspect(directory), after = inspect(file);
+        if (!privateDir(afterDir) || !owned(after, 0o140000) || !same(beforeDir, afterDir) || !same(before, after)) return false;
+        return file.delete(null) === true;
+    } catch (_) {
+        return false;
+    }
+}

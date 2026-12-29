@@ -20,6 +20,14 @@ export function local(m, x, y) {
     return [Math.floor((x - m.x) * w / m.width), Math.floor((y - m.y) * h / m.height)];
 }
 
+// A cursor beyond an output still pulls the eye toward its nearest edge.
+export function gaze(m, x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const {w, h} = geometry(m);
+    const clamp = (v, max) => Math.max(0, Math.min(max - 1, Math.floor(v)));
+    return [clamp((x - m.x) * w / m.width, w), clamp((y - m.y) * h / m.height, h)];
+}
+
 export function request(serial, outputs, locked) {
     if (outputs.length > OUTPUTS)
         throw new Error('Too many monitors');

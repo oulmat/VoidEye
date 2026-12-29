@@ -75,7 +75,7 @@ def run(binary):
         empty = subprocess.run(args, env=env, capture_output=True, timeout=10)
         assert empty.returncode and b'Desktop Bridge' in empty.stderr, empty.stderr
         with socket.socket(socket.AF_UNIX) as server:
-            server.bind(str(root/'voideye-gnome-v3.sock'))
+            server.bind(str(root/'voideye-gnome-v4.sock'))
             server.listen(1)
             server.settimeout(15)
             for malformed in [False, True]:

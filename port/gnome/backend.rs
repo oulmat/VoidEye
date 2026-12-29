@@ -4,6 +4,8 @@
 mod desktop;
 #[path = "frame.rs"]
 mod frame;
+#[path = "socket_state.rs"]
+mod socket_state;
 #[path = "wire.rs"]
 mod wire;
 
@@ -12,6 +14,7 @@ use std::{
     io::{self, Read, Write},
     net::Shutdown,
     os::unix::{
+        ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         net::UnixStream,
     },
@@ -42,8 +45,14 @@ pub(crate) fn bridge_available() -> Result<bool, String> {
     if !runtime.is_absolute() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err("Unsafe XDG_RUNTIME_DIR; GNOME wallpaper not started.".into());
     }
-    match fs::symlink_metadata(runtime.join("voideye-gnome-v3.sock")) {
-        Ok(m) if m.file_type().is_socket() && m.uid() == uid => Ok(true),
+    let path = runtime.join("voideye-gnome-v4.sock");
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_socket() && m.uid() == uid => {
+            // A stale filesystem socket is not a running bridge. Inspect the
+            // kernel's Unix socket table without connecting or unlinking.
+            let table = fs::read("/proc/net/unix").map_err(|e| e.to_string())?;
+            Ok(socket_state::listed(&table, path.as_os_str().as_bytes()))
+        }
         Ok(_) => Err("Desktop bridge path is not a user-owned socket".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.to_string()),
@@ -60,7 +69,7 @@ fn connect(plasma: bool) -> Result<UnixStream, String> {
     let path = runtime.join(if plasma {
         "voideye-plasma-v1.sock"
     } else {
-        "voideye-gnome-v3.sock"
+        "voideye-gnome-v4.sock"
     });
     let help = if plasma {
         "Select the VoidEye desktop wallpaper plugin in Plasma before starting the renderer."
