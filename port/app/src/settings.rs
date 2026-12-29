@@ -238,7 +238,7 @@ impl Console {
                 self.gnome_offer = false;
                 match result {
                     Ok(gnome_setup::Outcome::Ready) => { self.notice = None; self.start_wallpaper(); }
-                    Ok(gnome_setup::Outcome::Relogin) => self.notice = Some(if ru {"Расширение установлено. Сохраните работу, выйдите из сеанса GNOME и войдите снова. Затем нажмите «Запустить обои»."} else {"Bridge installed. Save your work, log out of GNOME and log back in. Then press Start Wallpaper."}.into()),
+                    Ok(gnome_setup::Outcome::Relogin) => self.notice = Some(if ru {"Расширение установлено. Сохраните работу, выйдите из сеанса GNOME и войдите снова. Затем нажмите «Запустить обои». Перезагрузка ПК не нужна."} else {"Bridge installed. Save your work, log out of GNOME and log back in. Then press Start Wallpaper. No reboot is needed."}.into()),
                     Err(e) => self.notice = Some(e),
                 }
             }
@@ -248,7 +248,7 @@ impl Console {
         }
         if !self.gnome_offer { return; }
         ui.separator();
-        ui.label(if ru {"Для обоев GNOME требуется локальное расширение VoidEye Desktop Bridge. Установить/включить его для текущего пользователя? Без sudo, без загрузок. После установки может потребоваться повторный вход."} else {"GNOME wallpaper requires the bundled VoidEye Desktop Bridge. Install/enable it for this user? No sudo or downloads. A new login may be required."});
+        ui.label(if ru {"Для обоев GNOME требуется локальное расширение VoidEye Desktop Bridge. Установить, обновить или включить его для текущего пользователя? Без sudo, без загрузок. После установки может потребоваться повторный вход."} else {"GNOME wallpaper requires the bundled VoidEye Desktop Bridge. Install, update or enable it for this user? No sudo or downloads. A new login may be required."});
         ui.horizontal_wrapped(|ui| {
             if self.gnome_job.is_some() {
                 ui.spinner(); ui.label(if ru {"Настройка расширения…"} else {"Setting up bridge…"});

@@ -1,8 +1,12 @@
 //! Render the same authored Vulkan shaders, animation and particles as preview,
 //! directly to an offscreen texture. Never capture the desktop or make a window.
-use super::wire::{fit, Request};
+use super::{
+    desktop,
+    wire::{fit, Request},
+};
 use crate::gpu::{self, EyeRenderer, SoftwarePolicy};
 use std::time::{Duration, Instant};
+use std::{fs::File, os::unix::fs::FileExt, sync::mpsc::Receiver};
 use voideye_core::{
     animation::{look_for, Animation},
     contracts::{Config, MonitorInfo},
@@ -56,8 +60,15 @@ pub struct Renderer {
     queue: wgpu::Queue,
     eye: EyeRenderer,
     software: Option<SoftwarePolicy>,
+    screens: Vec<Screen>,
+    cold: bool,
+    scale: f64,
+    slow: u32,
+    fast: u32,
+}
+struct Screen {
+    id: String,
     target: Option<Target>,
-    pub pixels: Vec<u8>,
     anim: Box<Animation>,
     pointer: Pointer,
     last: Instant,
@@ -76,7 +87,10 @@ impl Renderer {
         }))
         .ok_or("GNOME wallpaper: no Vulkan adapter")?;
         let info = adapter.get_info();
-        eprintln!("Desktop bridge renderer: {} ({:?}, {:?})",info.name, info.backend, info.device_type);
+        eprintln!(
+            "Desktop bridge renderer: {} ({:?}, {:?})",
+            info.name, info.backend, info.device_type
+        );
         let software = SoftwarePolicy::from_adapter(&adapter);
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -93,14 +107,27 @@ impl Renderer {
             wgpu::TextureFormat::Rgba8Unorm,
             crate::wallpaper::shader_key(cfg)?,
         )?;
-        let now = Instant::now();
         Ok(Self {
             device,
             queue,
             eye,
             software,
+            screens: Vec::new(),
+            cold: true,
+            scale: 1.0,
+            slow: 0,
+            fast: 0,
+        })
+    }
+    pub fn screen(&mut self, index: usize, id: &str, cfg: &Config) {
+        let now = Instant::now();
+        if self.screens.get(index).is_some_and(|s| s.id == id) {
+            return;
+        }
+        self.screens.truncate(index);
+        self.screens.push(Screen {
+            id: id.into(),
             target: None,
-            pixels: Vec::new(),
             anim: Box::new(Animation::new(0x474e_4f4d45)),
             pointer: Pointer::new(now),
             last: now,
@@ -112,24 +139,61 @@ impl Renderer {
         self.eye.ensure_shader(&self.device, candidate)?;
         self.eye.ensure_shader(&self.device, old)
     }
-    pub fn rate(&self, fps: u32) -> u32 {
-        self.software.map_or(fps, |p| p.rate(fps, 1)).clamp(1, 20)
+    pub fn rate(&self, fps: u32, count: usize) -> u32 {
+        self.software
+            .map_or(fps, |p| p.rate(fps, count))
+            .clamp(1, 60)
     }
-    pub fn reset(&mut self, now: Instant) {
-        self.anim.reset_transient_effects();
-        self.pointer.reset(now);
-        self.last = now;
+    // Require sustained pressure or headroom. A shader warm-up or a single
+    // missed deadline must not trigger a resize and another allocation.
+    pub fn adapt(&mut self, elapsed: Duration, budget: Duration) {
+        if self.software.is_some() {
+            return;
+        }
+        self.slow = if elapsed > budget { self.slow + 1 } else { 0 };
+        self.fast = if elapsed < budget.mul_f32(0.55) {
+            self.fast + 1
+        } else {
+            0
+        };
+        if self.slow >= 12 {
+            self.scale = (self.scale - 0.125).max(0.5);
+            self.slow = 0;
+        } else if self.fast >= 180 {
+            self.scale = (self.scale + 0.125).min(1.0);
+            self.fast = 0;
+        }
     }
-    pub fn render(&mut self, r: Request, cfg: &Config) -> Result<[u32; 2], String> {
+    pub fn retain(&mut self, count: usize) {
+        self.screens.truncate(count);
+    }
+    pub fn reset(&mut self, i: usize, now: Instant) {
+        if let Some(s) = self.screens.get_mut(i) {
+            s.reset(now);
+            s.target = None;
+        }
+    }
+    pub fn submit(
+        &mut self,
+        index: usize,
+        id: &str,
+        r: Request,
+        cfg: &Config,
+        count: usize,
+        plasma: bool,
+    ) -> Result<Pending, String> {
+        self.screen(index, id, cfg);
+        let screen = &mut self.screens[index];
         let now = Instant::now();
-        if self.design != cfg.design_key() || now.duration_since(self.last) > Duration::from_secs(2)
+        if screen.design != cfg.design_key()
+            || now.duration_since(screen.last) > Duration::from_secs(2)
         {
-            self.reset(now);
-            self.design = cfg.design_key();
+            screen.reset(now);
+            screen.design = cfg.design_key();
         }
         let [w, h] = [u32::from(r.width), u32::from(r.height)];
         let info = MonitorInfo {
-            id: "GNOME primary".into(),
+            id: id.to_owned(),
             left: 0,
             top: 0,
             width: w,
@@ -138,18 +202,35 @@ impl Renderer {
             dpi: 96,
             primary: true,
         };
-        let size = self
-            .software
-            .map_or_else(|| fit(r.width, r.height), |p| p.wallpaper_size(w, h, 1));
-        if self.target.as_ref().map(|t| t.size) != Some(size) {
-            self.target = Some(Target::new(&self.device, size));
+        let mut size = if plasma {
+            fit(r.width, r.height)
+        } else {
+            desktop::size(
+                r,
+                count,
+                self.scale,
+                self.device.limits().max_texture_dimension_2d,
+            )
+        };
+        if let Some(policy) = self.software {
+            size = policy.wallpaper_size(w, h, count);
         }
-        let t = self.target.as_ref().unwrap();
-        let sample = self.pointer.sample(now, r.xy, r.down, r.xy.is_none(), cfg);
+        if screen.target.as_ref().map(|t| t.size) != Some(size) {
+            screen.target = Some(Target::new(&self.device, size));
+        }
+        let t = screen.target.as_ref().unwrap();
+        // GNOME reports an observed desktop press, including short taps.
+        // Prime a release for this discrete edge; Plasma still samples levels.
+        if !plasma && r.down {
+            screen.pointer.sample(now, r.xy, false, true, cfg);
+        }
+        let sample = screen
+            .pointer
+            .sample(now, r.xy, r.down, r.xy.is_none(), cfg);
         let (m, s) = gpu::scaled_input(&info, sample, size);
-        let dt = (now - self.last).as_secs_f32().min(0.25);
-        self.last = now;
-        let f = self.anim.frame(
+        let dt = (now - screen.last).as_secs_f32().min(0.25);
+        screen.last = now;
+        let f = screen.anim.frame(
             &m,
             cfg,
             s,
@@ -159,9 +240,9 @@ impl Renderer {
         );
         self.eye
             .ensure_shader(&self.device, crate::wallpaper::shader_key(cfg)?)?;
-        let look = look_for(cfg, 2, Some(&self.anim));
+        let look = look_for(cfg, 2, Some(&screen.anim));
         self.eye
-            .prepare(&self.queue, &f, &look, self.anim.particles_uniform());
+            .prepare(&self.queue, &f, &look, screen.anim.particles_uniform());
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -208,10 +289,25 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |v| {
             let _ = tx.send(v);
         });
+        Ok(Pending {
+            index,
+            size,
+            pitch: t.pitch,
+            rx,
+        })
+    }
+    pub fn finish(&mut self, job: Pending, destination: Destination<'_>) -> Result<(), String> {
+        let Pending {
+            index,
+            size: [w, h],
+            rx,
+            ..
+        } = job;
+        let t = self.screens[index].target.as_ref().unwrap();
         let start = Instant::now();
         // The first lavapipe submission can lazily compile a large fragment
         // shader. Later frames use a short normal deadline.
-        let cold_cpu = self.software.is_some() && self.pixels.is_empty();
+        let cold_cpu = self.software.is_some() && self.cold;
         let limit = Duration::from_secs(if cold_cpu { 55 } else { 12 });
         loop {
             let _ = self.device.poll(wgpu::Maintain::Poll);
@@ -230,17 +326,40 @@ impl Renderer {
                     eprintln!("VoidEye: desktop bridge stopped: Vulkan queue did not return frame {}x{} within {}s; try Preview or a hardware Vulkan adapter.",w,h,limit.as_secs());
                     std::process::exit(1);
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => std::thread::sleep(Duration::from_micros(450)),
             }
         }
-        self.pixels.clear();
-        {
-            let mapped = slice.get_mapped_range();
-            for row in mapped.chunks_exact(t.pitch as usize) {
-                self.pixels.extend_from_slice(&row[..4 * w as usize]);
+        self.cold = false;
+        let mapped = t.read.slice(..).get_mapped_range();
+        let result = match destination {
+            Destination::Shared(file, offset) => file.write_all_at(&mapped, offset),
+            Destination::Plasma(pixels) => {
+                pixels.clear();
+                for row in mapped.chunks_exact(t.pitch as usize) {
+                    pixels.extend_from_slice(&row[..4 * w as usize]);
+                }
+                Ok(())
             }
-        }
+        };
+        drop(mapped);
         t.read.unmap();
-        Ok(size)
+        result.map_err(|e| e.to_string())
     }
+}
+impl Screen {
+    fn reset(&mut self, now: Instant) {
+        self.anim.reset_transient_effects();
+        self.pointer.reset(now);
+        self.last = now;
+    }
+}
+pub enum Destination<'a> {
+    Shared(&'a File, u64),
+    Plasma(&'a mut Vec<u8>),
+}
+pub struct Pending {
+    index: usize,
+    pub size: [u32; 2],
+    pub pitch: u32,
+    rx: Receiver<Result<(), wgpu::BufferAsyncError>>,
 }

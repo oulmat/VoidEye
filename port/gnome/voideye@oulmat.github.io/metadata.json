@@ -2,8 +2,8 @@
   "uuid": "voideye@oulmat.github.io",
   "name": "VoidEye Desktop Bridge",
   "description": "Show the local VoidEye renderer behind desktop icons on GNOME Wayland. Inactive until Start Wallpaper.",
-  "shell-version": ["46", "48", "51"],
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
   "session-modes": ["user", "unlock-dialog"],
-  "version": 2,
+  "version": 3,
   "url": "https://github.com/oulmat/VoidEye"
 }

@@ -3,7 +3,7 @@
 use std::path::Path;
 const UUID: &str = "voideye@oulmat.github.io";
 const BUNDLE: &str = "voideye@oulmat.github.io.shell-extension.zip";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Ready,
@@ -22,12 +22,17 @@ fn version(s: &str) -> Option<u32> {
         .find_map(|line| line.trim().strip_prefix("Version:")?.trim().parse().ok())
 }
 // CLI output uses LC_ALL=C. An absent extension is distinct from an unknown version.
-fn plan_with<F>(shell: &str, bundle: &Path, mut call: F) -> Result<Outcome, String>
+fn plan_with<F>(
+    shell: &str,
+    bundle: &Path,
+    disk: Option<u32>,
+    mut call: F,
+) -> Result<Outcome, String>
 where
     F: FnMut(&[&std::ffi::OsStr]) -> Result<Option<String>, String>,
 {
     use std::ffi::OsStr;
-    if !matches!(major(shell), Some(46 | 48 | 51)) {
+    if !matches!(major(shell), Some(45..=51)) {
         return Err(format!(
             "Unsupported GNOME Shell: {}. Preview still works.",
             shell.trim()
@@ -35,34 +40,98 @@ where
     }
     let info = [OsStr::new("info"), OsStr::new(UUID)];
     let enable = [OsStr::new("enable"), OsStr::new(UUID)];
-    let initial = call(&info)?;
-    match initial.as_deref().map(version) {
-        Some(Some(v)) if v == VERSION => {
-            call(&enable)?;
-            return Ok(Outcome::Ready);
+    let mut info_text = call(&info)?;
+    let loaded = info_text
+        .as_deref()
+        .map(|s| version(s).ok_or("Unknown extension version"))
+        .transpose()?;
+    if [disk, loaded]
+        .into_iter()
+        .flatten()
+        .any(|v| v == 0 || v > VERSION)
+    {
+        return Err("Refusing to overwrite an unknown or newer VoidEye extension.".into());
+    }
+    if disk != Some(VERSION) && loaded != Some(VERSION) {
+        // Never uninstall first or force-overwrite a path unknown to us.
+        // On Wayland the session may keep reporting the old module until login.
+        if disk.is_some() {
+            call(&[
+                OsStr::new("install"),
+                OsStr::new("--force"),
+                bundle.as_os_str(),
+            ])?;
+        } else {
+            call(&[OsStr::new("install"), bundle.as_os_str()])?;
         }
-        Some(Some(v)) if v < VERSION => {
-            // Only our old bridge, after an explicit user confirmation.
-            call(&[OsStr::new("uninstall"), OsStr::new(UUID)])?;
-        }
-        Some(_) => {
-            return Err(
-                "Unrecognized or newer VoidEye extension version; refusing to overwrite it.".into(),
+        info_text = call(&info)?;
+    }
+    if info_text.as_deref().and_then(version) != Some(VERSION) {
+        return Ok(Outcome::Relogin);
+    }
+    call(&enable)?;
+    Ok(Outcome::Ready)
+}
+
+fn active(info: &str) -> bool {
+    version(info) == Some(VERSION)
+        && info.lines().any(|line| {
+            matches!(
+                line.trim().strip_prefix("State:").map(str::trim),
+                Some("ACTIVE" | "ENABLED")
             )
+        })
+}
+
+// During login, Shell can briefly drop a read-only info call even
+// after creating the socket. Retry inspection only, never installation.
+fn inspect_with<F>(mut query: F) -> Result<Option<String>, String>
+where
+    F: FnMut() -> Result<Option<String>, String>,
+{
+    match query() {
+        Err(e) if e.contains("Failed to connect to GNOME Shell") => {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            query()
         }
-        None => {}
+        result => result,
     }
-    call(&[
-        OsStr::new("install"),
-        OsStr::new("--force"),
-        bundle.as_os_str(),
-    ])?;
-    if call(&info)?.as_deref().and_then(version) == Some(VERSION) {
-        call(&enable)?;
-        Ok(Outcome::Ready)
-    } else {
-        Ok(Outcome::Relogin)
+}
+
+#[cfg(target_os = "linux")]
+fn installed() -> Result<Option<u32>, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::{env, fs, path::PathBuf};
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .ok_or("Missing user data directory")?;
+    let path = data.join("gnome-shell/extensions").join(UUID);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        x => x.map_err(|e| e.to_string())?,
+    };
+    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
+    let file = path.join("metadata.json");
+    if !meta.is_dir()
+        || meta.uid() != uid
+        || !fs::symlink_metadata(&file)
+            .is_ok_and(|m| m.is_file() && m.uid() == uid && m.len() <= 65536)
+    {
+        return Err("Refusing to replace an unrecognized local extension path.".into());
     }
+    let obj: serde_json::Value =
+        serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if obj["uuid"] != UUID {
+        return Err("Unexpected installed extension UUID.".into());
+    }
+    obj["version"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .map(Some)
+        .ok_or_else(|| "Unknown installed extension version.".into())
 }
 #[cfg(target_os = "linux")]
 fn run_cli(program: &str, args: &[&std::ffi::OsStr]) -> Result<std::process::Output, String> {
@@ -99,7 +168,7 @@ pub(super) fn setup() -> Result<Outcome, String> {
                 .into(),
         );
     }
-    let outcome = plan_with(&String::from_utf8_lossy(&shell.stdout), &bundle, |args| {
+    let command = |args: &[&std::ffi::OsStr]| -> Result<Option<String>, String> {
         let output = run_cli("/usr/bin/gnome-extensions", args)?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -122,15 +191,42 @@ pub(super) fn setup() -> Result<Outcome, String> {
             output.status,
             stderr.trim()
         ))
-    })?;
+    };
+    let cli = |args: &[&std::ffi::OsStr]| {
+        if args
+            .first()
+            .is_some_and(|s| *s == std::ffi::OsStr::new("info"))
+        {
+            inspect_with(|| command(args))
+        } else {
+            command(args)
+        }
+    };
+    let outcome = plan_with(
+        &String::from_utf8_lossy(&shell.stdout),
+        &bundle,
+        installed()?,
+        cli,
+    )?;
     if outcome == Outcome::Ready {
-        for _ in 0..20 {
-            if crate::gnome::bridge_available()? {
-                return Ok(Outcome::Ready);
+        let mut last = String::new();
+        for attempt in 0..20 {
+            if attempt == 0 || attempt == 19 || crate::gnome::bridge_available()? {
+                last = cli(&["info".as_ref(), UUID.as_ref()])?.unwrap_or_default();
+                if active(&last) && crate::gnome::bridge_available()? {
+                    return Ok(Outcome::Ready);
+                }
+                if last.contains("log out") {
+                    return Ok(Outcome::Relogin);
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        return Err("GNOME did not create the VoidEye bridge socket after enable. Check Extensions for errors.".into());
+        let state = last
+            .lines()
+            .find(|line| line.trim().starts_with("State:"))
+            .unwrap_or("unknown state");
+        return Err(format!("VoidEye bridge did not start ({state}). Check Extensions for errors and ensure user extensions are enabled."));
     }
     Ok(outcome)
 }
@@ -140,11 +236,12 @@ mod tests {
     use std::collections::VecDeque;
     fn simulated(
         shell: &str,
+        disk: Option<u32>,
         responses: &[Option<&str>],
     ) -> (Result<Outcome, String>, Vec<Vec<String>>) {
         let mut responses: VecDeque<_> = responses.iter().copied().collect();
         let mut calls = Vec::new();
-        let result = plan_with(shell, Path::new(BUNDLE), |args| {
+        let result = plan_with(shell, Path::new(BUNDLE), disk, |args| {
             calls.push(
                 args.iter()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -159,42 +256,79 @@ mod tests {
         (result, calls)
     }
     #[test]
+    fn transient_shell_inspection_retries_but_other_errors_propagate() {
+        let mut calls = 0;
+        assert_eq!(
+            inspect_with(|| {
+                calls += 1;
+                if calls == 1 {
+                    Err("Failed to connect to GNOME Shell".into())
+                } else {
+                    Ok(Some("Version: 3".into()))
+                }
+            }),
+            Ok(Some("Version: 3".into()))
+        );
+        assert_eq!(calls, 2);
+        let _ = inspect_with(|| {
+            calls += 1;
+            Err("permission denied".into())
+        });
+        assert_eq!(calls, 3);
+    }
+    #[test]
     fn supported_majors_and_unknown() {
-        for s in ["GNOME Shell 46.9", "GNOME Shell 48.7", "GNOME Shell 51.2"] {
-            let (r, c) = simulated(s, &[Some("  Version: 2"), Some("")]);
+        for v in 45..=51 {
+            let (r, c) = simulated(
+                &format!("GNOME Shell {v}.2"),
+                Some(3),
+                &[Some("Version: 3"), Some("")],
+            );
             assert_eq!(r, Ok(Outcome::Ready));
             assert_eq!(c[1][0], "enable");
         }
-        assert!(simulated("GNOME Shell 52.0", &[]).0.is_err());
+        assert!(simulated("GNOME Shell 52.0", None, &[]).0.is_err());
+        assert!(active("Version: 3\n State: ACTIVE"));
+        assert!(active("Version: 3\n State: ENABLED"));
+        for state in ["DISABLED", "INACTIVE", "OUT OF DATE", "ERROR"] {
+            assert!(!active(&format!("Version: 3\n State: {state}")));
+        }
     }
     #[test]
-    fn old_is_replaced_and_relogin_is_reported() {
+    fn upgrade_once_even_if_shell_caches_v2() {
         let (r, c) = simulated(
             "GNOME Shell 51.2",
-            &[Some("Version: 1"), Some(""), Some(""), None],
+            Some(2),
+            &[Some("Version: 2"), Some(""), Some("Version: 2")],
         );
         assert_eq!(r, Ok(Outcome::Relogin));
-        assert_eq!(
-            c.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(),
-            ["info", "uninstall", "install", "info"]
-        );
-        assert_eq!(c[2][1], "--force");
+        assert_eq!(c[1][..2], ["install", "--force"]);
+        let (r, c) = simulated("GNOME Shell 51.2", Some(3), &[Some("Version: 2")]);
+        assert_eq!(r, Ok(Outcome::Relogin));
+        assert_eq!(c.len(), 1);
     }
     #[test]
     fn new_install_can_enable_without_relogin() {
         let (r, c) = simulated(
             "GNOME Shell 51.2",
-            &[None, Some(""), Some("Version: 2"), Some("")],
+            None,
+            &[None, Some(""), Some("Version: 3"), Some("")],
         );
         assert_eq!(r, Ok(Outcome::Ready));
+        assert_eq!(c[1], ["install", BUNDLE]);
         assert_eq!(c[3][0], "enable");
+        assert_eq!(
+            simulated("GNOME Shell 51.0", None, &[None, Some(""), None]).0,
+            Ok(Outcome::Relogin)
+        );
     }
     #[test]
     fn no_downgrade_or_unknown_overwrite() {
-        for info in ["Version: 3", "garbage"] {
-            let (r, c) = simulated("GNOME Shell 51.2", &[Some(info)]);
-            assert!(r.is_err());
-            assert_eq!(c.len(), 1);
+        for info in ["Version: 4", "garbage"] {
+            assert!(simulated("GNOME Shell 51.2", Some(2), &[Some(info)])
+                .0
+                .is_err());
         }
+        assert!(simulated("GNOME Shell 51.2", Some(4), &[None]).0.is_err());
     }
 }

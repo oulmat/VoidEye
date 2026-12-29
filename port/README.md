@@ -40,10 +40,9 @@ unverified overlay over other apps.
   conflicting desktop window. The separate Linux test report lists actual
   window-manager results. [Linux requirements](docs/LINUX.md) · [Native QA](docs/LINUX_QA_2026-12-27.md). Actual X11/Openbox guest test: 2 vCPU and 2 GiB, restored original framebuffer on exit. The Debian candidate requires glibc 2.39+.
 - Linux Wayland: experimental native background layer-shell for suitable bare
-  compositors; normal KDE Plasma uses an opt-in wallpaper type. GNOME Shell 46/48/51.x (51.x API target, native verification pending)
-  uses an explicitly enabled extension. The initial desktop bridge supports the
-  primary monitor, capped frame transport and desktop-local pointer interaction;
-  it cannot capture global pointer input. These paths require compositor-specific
+  compositors; normal KDE Plasma uses an opt-in wallpaper type. GNOME Shell 45–51
+  uses the opt-in v3 extension with bounded shared frames, monitor selection,
+  adaptive resolution and desktop-local pointer interaction. These paths require compositor-specific
   acceptance tests. See [KDE](docs/KDE_WAYLAND.md) and [GNOME](gnome/README.md).
   Do not grant raw keyboard/mouse access as a workaround.
 - macOS Apple Silicon / Intel: native AppKit attachment and Metal shader path

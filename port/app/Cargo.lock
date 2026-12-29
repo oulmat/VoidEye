@@ -2528,6 +2528,7 @@ dependencies = [
  "libloading",
  "pollster",
  "raw-window-handle",
+ "serde_json",
  "voideye-port-core",
  "wayland-backend",
  "wayland-client",

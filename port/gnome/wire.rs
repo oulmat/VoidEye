@@ -1,4 +1,4 @@
-//! Small, fixed-size local protocol. No arbitrary paths, command strings, codecs or shell eval.
+//! Plasma v1 framing and shared validation of local pixel coordinates.
 pub const MAX_EDGE: u16 = 768;
 pub const MAX_PIXELS: u32 = 360_000;
 pub const MAX_GEOM: u16 = 16384;
@@ -12,21 +12,22 @@ pub struct Request {
 }
 impl Request {
     pub fn parse(b: &[u8; 16]) -> Result<Self, String> {
+        if &b[..4] != b"VEQ1" || b[13..] != [0; 3] {
+            return Err("Invalid VoidEye frame request".into());
+        }
+        Self::from_fields(&b[4..13])
+    }
+    pub fn from_fields(b: &[u8]) -> Result<Self, String> {
         let u = |i| u16::from_le_bytes([b[i], b[i + 1]]);
-        let w = u(4);
-        let h = u(6);
-        let x = u(8) as i16;
-        let y = u(10) as i16;
-        if &b[..4] != b"VEQ1"
-            || b[13..] != [0; 3]
-            || b[12] & !3 != 0
-            || !(1..=MAX_GEOM).contains(&w)
-            || !(1..=MAX_GEOM).contains(&h)
-        {
+        let w = u(0);
+        let h = u(2);
+        let x = u(4) as i16;
+        let y = u(6) as i16;
+        if b[8] & !3 != 0 || !(1..=MAX_GEOM).contains(&w) || !(1..=MAX_GEOM).contains(&h) {
             return Err("Invalid VoidEye frame request".into());
         }
         let xy = match (x, y) {
-            (-1, -1) if b[12] & 1 == 0 => None,
+            (-1, -1) if b[8] & 1 == 0 => None,
             (x, y) if x >= 0 && y >= 0 && (x as u16) < w && (y as u16) < h => {
                 Some([x as i32, y as i32])
             }
@@ -36,8 +37,8 @@ impl Request {
             width: w,
             height: h,
             xy,
-            down: b[12] & 1 != 0,
-            fullscreen: b[12] & 2 != 0,
+            down: b[8] & 1 != 0,
+            fullscreen: b[8] & 2 != 0,
         })
     }
 }
