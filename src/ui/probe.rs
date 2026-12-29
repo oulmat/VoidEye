@@ -968,12 +968,10 @@ unsafe fn study_gallery(
     c.eye_pack = Some("vesper".into());
     u.sync(&c, m, false, &["Мой вариант".into()]);
     tabs(u, 1, 0)?;
-    let src = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/ui/depth-vesper-v1.hlsl"),
-    )
-    .map_err(|e| e.to_string())?;
+    // The distributed Vesper is ABI v2; this probe deliberately exercises the original v1.
+    let src = include_bytes!("../../tests/fixtures/vesper-v1.hlsl");
     demand(u.get(MATERIAL).is_none(), "legacy Vesper exposes b1")?;
-    render_study(u, &mut g, Some(&src), 1, false)?;
+    render_study(u, &mut g, Some(src), 1, false)?;
     capture_as(u, dir, "studio-legacy.bmp")?;
     // 144 DPI (150%) scaled render check
     u.state.dpi.set(144);

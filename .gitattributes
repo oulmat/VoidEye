@@ -1,1 +1,2 @@
+port/vendor/winit/** linguist-vendored=true
 RUST-LIBRARY-COPYRIGHT.html linguist-documentation

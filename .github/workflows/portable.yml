@@ -1,0 +1,328 @@
+name: Experimental Linux and macOS port
+# Targeted pushes deliberately do not establish full CI coverage.
+# Full PRs and ordinary pushes are always checked on all three platforms.
+run-name: >-
+  Portable CI / ${{
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && 'linux' ||
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && 'macos' ||
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
+    ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
+    (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ')) && 'runtime-only (separate workflow)' ||
+    'all'
+  }} (all = full portable matrix)
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Which portable platform(s) to test; all is the full portable matrix'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - linux
+          - macos
+          - macos-arm64
+          - macos-intel
+  push:
+    branches: ['port/**']
+    paths: ['port/**', '.github/workflows/portable.yml', 'src/animation/**', 'src/animation.rs', 'src/contracts.rs', 'src/i18n.rs', 'shaders/**', 'eye-pack-examples/**']
+  pull_request:
+    paths: ['port/**', '.github/workflows/portable.yml', 'src/animation/**', 'src/animation.rs', 'src/contracts.rs', 'src/i18n.rs', 'shaders/**', 'eye-pack-examples/**']
+permissions:
+  contents: read
+concurrency:
+  # An Intel-only fix must not cancel an in-progress Linux or full run.
+  group: >-
+    portable-${{ github.ref }}-${{
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && 'linux' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && 'macos' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && 'macos-arm64' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && 'macos-intel' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ')) && 'intel-runtime-only' ||
+      'all'
+    }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] ')) }}
+    name: portable (${{ matrix.package }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # A single dynamic include list prevents excluded platforms from
+        # reappearing via GitHub's static matrix include expansion.
+        include: >-
+          ${{ fromJSON(
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'linux') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] '))) && '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","package":"linux-x64"}]' ||
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] '))) && '[{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]' ||
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-arm64') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] '))) && '[{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"}]' ||
+            ((github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-intel') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] '))) && '[{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]' ||
+            '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","package":"linux-x64"},{"runner":"macos-15","target":"aarch64-apple-darwin","package":"macos-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","package":"macos-x64"}]'
+          ) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 3
+      TARGET: ${{ matrix.target }}
+      PACKAGE: ${{ matrix.package }}
+      RUSTUP_TOOLCHAIN: 1.101.0
+      CARGO_TARGET_DIR: ${{ github.workspace }}/port/app/target
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Native build prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxext-dev libxtst-dev pkg-config libvulkan1 mesa-vulkan-drivers xvfb xauth openbox x11-utils python3-gi dbus-daemon libsystemd0
+      - name: Install pinned native toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add "$TARGET" --toolchain "$RUSTUP_TOOLCHAIN"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+      # Optional Intel dependency cache. Only trusted port-branch pushes;
+      # no credentials, whole home, cross-platform or pull-request cache.
+      - name: Fingerprint Intel SDK and toolchain
+        id: intel_cache_fingerprint
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') }}
+        continue-on-error: true
+        run: |
+          sdk="$({ xcodebuild -version; xcrun --sdk macosx --show-sdk-version; xcrun --sdk macosx --show-sdk-path; sw_vers; rustc -Vv; printf '%s\n' "${MACOSX_DEPLOYMENT_TARGET:-default}"; } | shasum -a 256 | cut -d ' ' -f1)"
+          test "${#sdk}" = 64
+          echo "sdk=$sdk" >> "$GITHUB_OUTPUT"
+      - name: Restore Intel Cargo registry cache
+        id: intel_cache_registry
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0, official tag
+        with:
+          path: ~/.cargo/registry
+          key: voideye-intel-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+          fail-on-cache-miss: false
+      - name: Restore Intel compiled dependency cache
+        id: intel_cache_target
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && steps.intel_cache_fingerprint.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: port/app/target
+          key: voideye-intel-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.intel_cache_fingerprint.outputs.sdk }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+          fail-on-cache-miss: false
+      - name: Invalidate all cached VoidEye application artifacts
+        if: ${{ runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') }}
+        env:
+          REGISTRY_RESTORE: ${{ steps.intel_cache_registry.outcome }}
+          TARGET_HIT: ${{ steps.intel_cache_target.outputs.cache-hit }}
+        run: |
+          # A failed restore can leave partial files on the disposable runner.
+          # Registry credentials and Cargo config are outside this exact path.
+          if [ "$REGISTRY_RESTORE" = failure ]; then
+            rm -rf -- "$HOME/.cargo/registry"
+          fi
+          if [ "$TARGET_HIT" = true ]; then
+            # Explicitly rebuild app/core from this checkout, including the
+            # native build script and shader inputs, even on an exact cache hit.
+            if ! cargo clean --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET" -p voideye-port -p voideye-port-core; then
+              echo "::warning::Could not isolate cached app/core artifacts; clearing this CI target directory."
+              cargo clean --manifest-path port/app/Cargo.toml
+            fi
+          elif [ -d "$CARGO_TARGET_DIR" ]; then
+            cargo clean --manifest-path port/app/Cargo.toml
+          fi
+      - name: Verify authored shader inputs
+        id: shader_inputs
+        run: python3 port/tools/shaders.py verify
+      - name: macOS menu bar and read-only login capability smoke
+        if: runner.os == 'macOS'
+        run: |
+          xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_session_smoke.m -framework AppKit -framework Foundation -framework ServiceManagement -o "$RUNNER_TEMP/voideye-session-smoke"
+          set +e
+          "$RUNNER_TEMP/voideye-session-smoke"
+          status=$?
+          set -e
+          if [ "$status" = 77 ]; then
+            echo "::warning::macOS menu bar smoke BLOCKED (no usable AppKit status item); manual desktop verification required."
+            echo "macOS menu bar: BLOCKED (not tested)" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" != 0 ]; then
+            exit "$status"
+          else
+            echo "macOS menu bar and read-only Login Item capability: PASS (registration/log in not tested)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: macOS native power API smoke (isolated notifications)
+        if: runner.os == 'macOS'
+        run: |
+          xcrun clang -DVOIDEYE_MAC_POWER_TEST -fobjc-arc -fobjc-exceptions port/tools/macos_power_smoke.m port/app/src/platform/macos_power.m -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -o "$RUNNER_TEMP/voideye-mac-power-smoke"
+          "$RUNNER_TEMP/voideye-mac-power-smoke"
+      - name: macOS SDK and independent native host smoke
+        id: host_smoke
+        if: runner.os == 'macOS'
+        run: |
+          xcrun clang -std=c11 -Wall -Wextra -Werror port/tools/test_macos_host_smoke_policy.c -o "$RUNNER_TEMP/voideye-host-policy"
+          "$RUNNER_TEMP/voideye-host-policy"
+          xcrun clang -std=c17 -Wall -Wextra -Werror port/tools/test_macos_reveal_gate.c -o "$RUNNER_TEMP/voideye-reveal-gate"
+          "$RUNNER_TEMP/voideye-reveal-gate"
+          xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_gpu_timeout_smoke.m port/app/src/platform/macos_gpu_native.m -framework AppKit -framework Foundation -framework QuartzCore -o "$RUNNER_TEMP/voideye-metal-timeout"
+          "$RUNNER_TEMP/voideye-metal-timeout"
+          xcrun clang -fobjc-arc -fobjc-exceptions port/tools/macos_host_smoke.m port/app/src/platform/macos_native.m -framework AppKit -framework CoreGraphics -framework Foundation -framework CoreFoundation -o "$RUNNER_TEMP/voideye-host-smoke"
+          set +e
+          "$RUNNER_TEMP/voideye-host-smoke"
+          status=$?
+          set -e
+          if [ "$status" = 77 ]; then
+            echo "result=blocked" >> "$GITHUB_OUTPUT"
+            echo "::warning::Native desktop smoke evidence unavailable; BLOCKED, not PASS."
+          elif [ "$status" != 0 ]; then
+            echo "result=failed" >> "$GITHUB_OUTPUT"
+            exit "$status"
+          else
+            echo "result=passed" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and unit-test core and app
+        id: native_build
+        if: ${{ !cancelled() && steps.shader_inputs.outcome == 'success' }}
+        run: |
+          cargo test --locked --release --manifest-path port/core/Cargo.toml --target "$TARGET"
+          cargo test --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
+          cargo build --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET"
+      # Persist compiled dependencies now, independently of any later native
+      # desktop/Metal/runtime failure. Caches are immutable per dependency key;
+      # only the first successful build for a dependency/SDK combination saves.
+      - name: Save Intel Cargo registry cache
+        if: ${{ !cancelled() && runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && steps.native_build.outcome == 'success' && steps.intel_cache_registry.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry
+          key: voideye-intel-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+      - name: Save Intel compiled dependency cache
+        if: ${{ !cancelled() && runner.os == 'macOS' && runner.arch == 'X64' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && steps.native_build.outcome == 'success' && steps.intel_cache_fingerprint.outcome == 'success' && steps.intel_cache_target.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: port/app/target
+          key: voideye-intel-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.intel_cache_fingerprint.outputs.sdk }}-${{ hashFiles('port/app/Cargo.lock', 'port/core/Cargo.lock', 'port/app/Cargo.toml', 'port/core/Cargo.toml', 'port/vendor/winit/**') }}
+      - name: Linux software Vulkan and isolated X11 preview
+        if: runner.os == 'Linux'
+        run: |
+          app="$CARGO_TARGET_DIR/$TARGET/release/voideye-port"
+          export WGPU_BACKEND=vulkan VOIDEYE_GPU_SOFTWARE=1 LP_NUM_THREADS=2
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/voideye-runtime"
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-test"
+          timeout 90s xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' env XDG_SESSION_TYPE=x11 "$app" --preview --duration-ms 2500 --config-dir "$RUNNER_TEMP/voideye-test"
+          VOIDEYE_POWER_SMOKE=1 bash port/tools/linux_x11_guard_smoke.sh "$app"
+          python3 port/tools/test_prepare_linux_pack.py
+          mkdir -p "$RUNNER_TEMP/voideye-pack-test/eyes"
+          cp -R port/examples/neon-seam "$RUNNER_TEMP/voideye-pack-test/eyes/"
+          VOIDEYE_QA_LOCAL_PACK=neon-seam "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-pack-test"
+          python3 port/gnome/test_renderer.py "$app"
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- /usr/bin/python3 port/tools/test_linux_sni.py
+          power_test_bin="$(cargo test --locked --release --manifest-path port/app/Cargo.toml --target "$TARGET" --no-run --message-format=json | python3 -c 'import json,sys; items=[json.loads(line) for line in sys.stdin]; paths=[m["executable"] for m in items if m.get("reason")=="compiler-artifact" and m.get("executable") and m.get("profile",{}).get("test") and m.get("target",{}).get("name")=="voideye-port"]; assert len(paths)==1, paths; print(paths[0])')"
+          /usr/bin/python3 port/tools/linux_power_bus_smoke.py "$power_test_bin"
+      - name: Native Metal offscreen smoke (macOS)
+        id: metal_smoke
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.native_build.outcome == 'success' }}
+        run: |
+          app="$CARGO_TARGET_DIR/$TARGET/release/voideye-port"
+          set +e
+          WGPU_BACKEND=metal "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-test" > "$RUNNER_TEMP/metal-result.txt" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/metal-result.txt"
+          if [ "$status" != 0 ]; then
+            if grep -Fq 'no native graphics adapter available' "$RUNNER_TEMP/metal-result.txt"; then
+              echo "result=blocked" >> "$GITHUB_OUTPUT"
+              echo "::warning::Runner has no Metal adapter; GPU smoke BLOCKED, not PASS."
+            else
+              echo "result=failed" >> "$GITHUB_OUTPUT"
+              exit "$status"
+            fi
+          else
+            # The bundled prepared eye exercises the same loader and actual Metal
+            # renderer used by local authors. Do not mark this pass on no-adapter.
+            python3 -B port/tools/test_prepare_linux_pack.py
+            mkdir -p "$RUNNER_TEMP/voideye-pack-test/eyes"
+            cp -R port/examples/neon-seam "$RUNNER_TEMP/voideye-pack-test/eyes/"
+            if VOIDEYE_QA_LOCAL_PACK=neon-seam WGPU_BACKEND=metal "$app" --self-test --config-dir "$RUNNER_TEMP/voideye-pack-test"; then
+              echo "result=passed" >> "$GITHUB_OUTPUT"
+            else
+              echo "result=failed" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+      - name: Package native candidate (not a published release)
+        id: package_native
+        if: ${{ !cancelled() && (success() || (runner.os == 'macOS' && steps.native_build.outcome == 'success')) }}
+        env:
+          HOST_RESULT: ${{ steps.host_smoke.outputs.result || steps.host_smoke.outcome }}
+          METAL_RESULT: ${{ steps.metal_smoke.outputs.result || steps.metal_smoke.outcome }}
+        run: |
+          mkdir -p port-out
+          app="$CARGO_TARGET_DIR/$TARGET/release/voideye-port"
+          if [ "$RUNNER_OS" = macOS ]; then
+            printf 'EXPERIMENTAL - not a published release\nRust build and unit tests: passed\nAppKit desktop smoke: %s\nMetal offscreen smoke: %s\nPhysical Mac desktop testing still required.\nIf AppKit failed, do not start wallpaper mode until the failure is diagnosed; self-test and preview only.\n' "$HOST_RESULT" "$METAL_RESULT" > port-out/QA_STATUS.txt
+            python3 -B port/tools/test_package_macos.py
+            arch=arm64
+            [ "$PACKAGE" != macos-x64 ] || arch=x86_64
+            # Shell uses bash -e -o pipefail; a sign/unzip/verification failure
+            # must fail the step and prevent upload of an unverified archive.
+            python3 -B port/tools/package_macos.py "$app" port-out/VoidEye.app --arch "$arch" \
+              --zip "port-out/VoidEye-0.2.1-$PACKAGE-test.zip" 2>&1 | tee port-out/PACKAGE_STATUS.txt
+            printf '\n--- Package verification (not notarization) ---\n' >> port-out/QA_STATUS.txt
+            cat port-out/PACKAGE_STATUS.txt >> port-out/QA_STATUS.txt
+            printf '\nPackaged runtime Start/Stop: requires separate runtime smoke below; no PASS inferred from packaging.\n' >> port-out/QA_STATUS.txt
+          else
+            mkdir -p port-out/portable
+            cp "$app" port-out/portable/
+            cp LICENSE port/README.md port/THIRD_PARTY_PORT_NOTICES.txt RUST-LIBRARY-COPYRIGHT.html port-out/portable/
+            node port/gnome/test-compat.mjs
+            node port/gnome/test-wire.mjs
+            node port/gnome/test-lifecycle.mjs
+            python3 port/gnome/package_extension.py port-out/portable/voideye@oulmat.github.io.shell-extension.zip
+            cp port/gnome/README.md port-out/portable/GNOME.md
+            cp port/gnome/QA.md port-out/portable/QA.md
+            cp port/docs/KDE_WAYLAND.md port/docs/LINUX_POWER.md port/docs/LINUX_TRAY_AUTOSTART.md port-out/portable/
+            cp -R port/kde port-out/portable/kde
+            mkdir -p port-out/portable/pack-tools
+            cp port/tools/prepare_linux_pack.py port/docs/LINUX_EYE_PACKS.md port-out/portable/pack-tools/
+            cp -R port/examples/neon-seam port-out/portable/pack-tools/
+            tar -C port-out/portable -czf "port-out/VoidEye-0.2.1-$PACKAGE-test.tar.gz" .
+          fi
+          (cd port-out && shasum -a 256 VoidEye-0.2.1-* > SHA256SUMS.txt)
+      - name: Packaged native settings and wallpaper Start/Stop (macOS)
+        id: runtime_smoke
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.package_native.outcome == 'success' && steps.host_smoke.outputs.result == 'passed' && steps.metal_smoke.outputs.result == 'passed' }}
+        run: |
+          python3 -B port/tools/test_macos_wallpaper_start_smoke.py -v
+          set +e
+          python3 -B port/tools/macos_wallpaper_start_smoke.py "port-out/VoidEye.app/Contents/MacOS/voideye-port" > "$RUNNER_TEMP/start-result.txt" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/start-result.txt"
+          if [ "$status" != 0 ]; then
+            echo "result=failed" >> "$GITHUB_OUTPUT"
+            printf '\nPackaged runtime Start/Stop: FAIL; do not use wallpaper mode until diagnosed.\n' >> port-out/QA_STATUS.txt
+          else
+            echo "result=passed" >> "$GITHUB_OUTPUT"
+            printf '\nPackaged runtime Start/Stop: PASS (native attachment/lease, runner only).\n' >> port-out/QA_STATUS.txt
+          fi
+          cat "$RUNNER_TEMP/start-result.txt" >> port-out/QA_STATUS.txt
+          exit "$status"
+      - name: Save build/test artifacts
+        if: ${{ !cancelled() && steps.package_native.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: experimental-${{ matrix.package }}${{ runner.os == 'macOS' && (steps.host_smoke.outputs.result != 'passed' || steps.metal_smoke.outputs.result != 'passed' || steps.runtime_smoke.outputs.result != 'passed') && '-unverified' || '' }}
+          path: |
+            port-out/*-test.zip
+            port-out/*-test.tar.gz
+            port-out/SHA256SUMS.txt
+            port-out/QA_STATUS.txt
+          if-no-files-found: error
+          retention-days: 7

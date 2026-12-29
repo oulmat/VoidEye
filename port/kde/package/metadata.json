@@ -1,0 +1,6 @@
+{
+  "KPackageStructure": "Plasma/Wallpaper",
+  "KPlugin": { "Id": "io.github.oulmat.voideye", "Name":"VoidEye", "Description":"Display the local VoidEye renderer underneath desktop widgets and icons", "License":"MIT", "Version":"0.1", "Icon":"preferences-desktop-wallpaper", "Authors":[{"Name":"VoidEye contributors"}] },
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "X-KDE-ParentApp": "org.kde.plasmashell"
+}

@@ -67,6 +67,7 @@ pub fn pose_frame(
         idle: std::time::Duration::from_secs(idle),
         known: true,
         stress,
+        click_pulse: crate::input::ClickPulse { serial: u64::from(stress > 0.), age_ms: (stress > 0.).then_some(0) },
     };
     let mut anim = Animation::new(seed("settings-thumbnail"));
     // Ignore blinking in the requested preview so an idle thumbnail doesn't
@@ -107,6 +108,7 @@ pub fn card_frame_for(c: &Config) -> FrameUniforms {
         speed: 0.,
         known: true,
         stress: 0.,
+        click_pulse: crate::input::ClickPulse::default(),
         idle: std::time::Duration::ZERO,
     };
     Animation::new(seed("catalog")).frame(&m, &c, mouse, 1., 1.)

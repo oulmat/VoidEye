@@ -255,7 +255,8 @@ float3 terminalEjectFX(float2 sv,float2 q) {
     float2 screenUV=sv/max(screen.xy,float2(1.,1.));
     float edgePad=min(min(screenUV.x,1.-screenUV.x),min(screenUV.y,1.-screenUV.y));
     float edgeDim=smoothstep(.0,.06,edgePad);
-    [branch] if(particleMeta.z==2. && particleMeta.x>.5) {
+    [branch] if(particleMeta.z==2.) {
+        if(particleMeta.x<=.5) return 0.;
         if(any(p<particleBounds.xy) || any(p>particleBounds.zw)) return 0.;
         float px=1./max(2.,.56*min(screen.x,screen.y)*eye.z);
         uint corner;

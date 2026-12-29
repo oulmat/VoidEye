@@ -28,21 +28,26 @@ float4 PSMain(float4 sv:SV_Position):SV_Target {
     float corruptBurstFade=corruptBurst ? smoothstep(.04,.14,max(shape.w,max(clock.y,particleMeta.y))) : 0.;
     float corruptOutPower=corruptBurst ? saturate(effects.z)*saturate(max(shape.w*1.12,max(clock.y*1.25,particleMeta.y)))*lerp(.35,1.,corruptBurstFade)
                                        : (corruptOn ? saturate(effects.z)*saturate(.28+clock.y*1.1+shape.w) : 0.);
-    bool termEjectOn=(particleMeta.z==2. && particleMeta.x>.5) ||
+    bool termEjectOn=particleMeta.z==2. ? particleMeta.x>.5 :
                      ((shape.w>.015 || material3.w>.015) && eye.w>.08);
-    // Void: fullscreen cosmic black hole (routed before normal eye box early-out!)
+    // Void's local tide extends beyond the normal eye box during a click.
     if(preset==3) {
         if(clock.z>=.995 || eye.w<.006) return float4(0,0,0,1);
         return voidPlate(q/.56,1/(.56*scale),saturate(eye.w));
     }
-    // Abyss: allow modest expanded scissor during plunge/recovery
-    bool abyssActive=preset==5 && clock.z<.995 && eye.w>.006 && (shape.w>.015 || shape.x>.015);
+    // Abyss: calm eye stays inside normal scissor; active portal/fall/impact renders fullscreen
+    // without VHS artifacts or edge clipping.
+    if(preset==5) {
+        if(clock.z>=.995 || eye.w<=.006) return float4(0,0,0,1);
+        bool abyssActive=shape.w>.008 || shape.x>.008 || abs(clock.y)>.008;
+        if(!abyssActive && (abs(q.x)>.66 || abs(q.y)>.44)) return float4(0,0,0,1);
+        return abyss(q/.56,1/(.56*scale),saturate(eye.w));
+    }
     float3 ejected=0.;
     [branch] if(crtOn && termEjectOn) ejected=terminalEjectFX(sv.xy,q);
     bool inNormal=abs(q.x)<=.66 && abs(q.y)<=.44;
-    bool inAbyss=abyssActive && abs(q.x)<=.78 && abs(q.y)<=.56;
     bool inCorruptEye=corruptOn && abs(q.x)<=.69 && abs(q.y)<=.46;
-    [branch] if (!inNormal && !inAbyss && !inCorruptEye) {
+    [branch] if (!inNormal && !inCorruptEye) {
         if(crtOn) {
             float3 bg=terminalCRT(sv.xy);
             bg=max(bg,ejected);
@@ -109,7 +114,6 @@ float4 PSMain(float4 sv:SV_Position):SV_Target {
         else if(preset==1) frame=crimson(p,pixel,lid);
         else if(preset==2) frame=terminal(p,pixel,lid,false,0.,0.);
         else if(preset==4) frame=corrupted(p,pixel,lid);
-        else frame=abyss(p,pixel,lid);
     }
     if(stormOn) {
         float2 mask=originalFxMask(p,lid,shape.y);

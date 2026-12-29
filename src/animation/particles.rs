@@ -35,6 +35,7 @@ pub(super) struct ParticleSystem {
     slots: [ParticleSlot; MAX_PARTICLES],
     head: usize,
     accum: f32,
+    last_press_serial: Option<u64>,
     pub(super) uniforms: ParticleUniforms,
 }
 impl Default for ParticleSystem {
@@ -43,6 +44,7 @@ impl Default for ParticleSystem {
             slots: [ParticleSlot::default(); MAX_PARTICLES],
             head: 0,
             accum: 0.,
+            last_press_serial: None,
             uniforms: ParticleUniforms::default(),
         }
     }
@@ -69,8 +71,22 @@ impl ParticleSystem {
         living: f32,
         awake: f32,
         dt: f32,
+        pulse: crate::input::ClickPulse,
         rng: &mut Rng,
     ) {
+        // Consume each physical press sequence at most once per output, even
+        // while the effect is disabled. Skip old events after a paused frame.
+        let previous = self.last_press_serial.replace(pulse.serial);
+        let fresh = pulse.age_ms.is_some_and(|age| age <= 150);
+        let presses = if fresh && c.react_clicks {
+            match previous {
+                Some(last) => {
+                    let delta = pulse.serial.wrapping_sub(last);
+                    if delta > 0 && (dt == 0. || dt > 0.15 || delta > 4) { 1 } else { delta.min(4) }
+                }
+                None => u64::from(pulse.serial != 0),
+            }
+        } else { 0 };
         let active_kind = match kind {
             Some(ShapedDesign::Terminal) if c.enable_glitch && awake > 0.05 => Some(2.0f32),
             Some(ShapedDesign::Corrupted) if c.enable_glitch && awake > 0.05 => Some(4.0f32),
@@ -89,7 +105,7 @@ impl ParticleSystem {
             self.clear();
             self.uniforms.meta[2] = preset_tag;
         }
-        if terminal && self.uniforms.meta[0] == 0. && frame.shape[3] <= 0.02 && lag <= 0.04 {
+        if terminal && self.uniforms.meta[0] == 0. && presses == 0 {
             return;
         }
         let gaze = [frame.motion[0], frame.motion[1]];
@@ -130,30 +146,37 @@ impl ParticleSystem {
 
         // Emit new particles from actual visible eye geometry (cell-exact for Terminal, tile-exact for Corrupted)
         let rate = if terminal {
-            if (stress > 0.02 || lag > 0.04) && frame.eye[3] > 0.25 {
-                let room = smooth((limit - alive) as f32 / 96.);
-                16.0 * room * (44.0 * stress + 64.0 * stress * stress + 22.0 * lag)
-                    * c.glitch.clamp(0.65, 1.5)
-            } else {
-                0.0
-            }
+            0.0 // Only real click edges emit Terminal digits; stress only colors their source.
         } else {
             let calm_ok = deform > 0.001 || living > 0.001;
             let base = if calm_ok { 5.0 * c.glitch } else { 0.0 };
             base + (18.0 + 44.0 * stress.max(glitch_burst)) * (stress.max(glitch_burst * 0.85))
         };
-        if alive == 0 && rate == 0. && self.uniforms.meta[0] == 0. {
-            return;
+        if terminal {
+            // A bounded instant cohort per press. Never queue deferred work.
+            self.accum = if frame.eye[3] > 0.25 {
+                ((presses as f32 * 80. * c.glitch.clamp(0.65, 1.5)).round()).min(192.)
+            } else { 0. };
+        } else {
+            if alive == 0 && rate == 0. && self.uniforms.meta[0] == 0. { return; }
+            self.accum = (self.accum + rate * dt).min(8.);
         }
-        let budget = if terminal { (limit - alive).min(64) as f32 } else { 8. };
-        self.accum = (self.accum + rate * dt).min(budget);
         while self.accum >= 1.0 {
             self.accum -= 1.0;
             let r_pick = rng.f();
             if terminal {
-                // The emission budget never exceeds the free slot count.
-                while self.slots[self.head].active {
-                    self.head = (self.head + 1) % limit;
+                // Prefer a vacant slot, otherwise retire the oldest visible
+                // digit. New clicks must remain responsive when all slots are full.
+                if self.slots[self.head].active {
+                    if let Some(offset) = (1..limit).find(|&n| !self.slots[(self.head + n) % limit].active) {
+                        self.head = (self.head + offset) % limit;
+                    } else {
+                        self.head = (0..limit).max_by(|&a, &b| {
+                            let a = &self.slots[a];
+                            let b = &self.slots[b];
+                            (a.age / a.life).total_cmp(&(b.age / b.life))
+                        }).unwrap_or(self.head);
+                    }
                 }
                 // Bias towards lit ring cells. Dark holes stay dark in the shader.
                 let (ox, oy) = if r_pick < 0.62 {

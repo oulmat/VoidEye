@@ -1,0 +1,2 @@
+*.spv binary
+manifest.json text eol=lf

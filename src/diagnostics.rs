@@ -49,6 +49,7 @@ fn sample(m: &MonitorInfo, t: f32) -> Sample {
         idle: Duration::ZERO,
         known: true,
         stress: 0.,
+        click_pulse: crate::input::ClickPulse::default(),
     }
 }
 fn pixel_info(bytes: &[u8]) -> (u64, usize) {

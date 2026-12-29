@@ -2,13 +2,13 @@ use crate::contracts::MonitorInfo;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT},
+    Foundation::{HWND, LPARAM, POINT},
     System::{SystemInformation::GetTickCount64, Threading::GetCurrentProcessId},
     UI::{
         Input::*,
         WindowsAndMessaging::{
-            GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect,
-            GetWindowThreadProcessId, IsChild, IsWindowVisible, WindowFromPoint, GA_ROOT, GW_OWNER,
+            GetAncestor, GetClassNameW, GetMessagePos, GetShellWindow, GetWindowThreadProcessId,
+            WindowFromPoint, GA_ROOT,
         },
     },
 };
@@ -20,6 +20,7 @@ struct Response {
     at: u32,
     energy: f32,
     attack: f32,
+    press_serial: u64,
 }
 impl Response {
     fn advance(&mut self, ms: u32, recovery: f32) {
@@ -33,6 +34,17 @@ impl Response {
         let impulse = (2. - self.energy).clamp(0., 0.245);
         self.energy += impulse;
         self.attack += impulse;
+        self.press_serial = self.press_serial.wrapping_add(1);
+    }
+    fn pulse(&self, ms: u32) -> ClickPulse {
+        ClickPulse {
+            serial: self.press_serial,
+            age_ms: (self.energy > 0.).then(|| ms.wrapping_sub(self.at)),
+        }
+    }
+    fn clear_energy(&mut self) {
+        let serial = self.press_serial;
+        *self = Self { press_serial: serial, ..Self::default() };
     }
     fn value(&self, ms: u32, c: &crate::contracts::Config) -> f32 {
         let dt = ms.wrapping_sub(self.at) as f32 * 0.001;
@@ -40,6 +52,12 @@ impl Response {
             * c.click_sensitivity)
             .clamp(0., 1.)
     }
+}
+/// Native left-down edges are independent of stress and persist across render skips.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClickPulse {
+    pub serial: u64,
+    pub age_ms: Option<u32>,
 }
 /// RIDEV_INPUTSINK only. Never suppress legacy input or register for the keyboard.
 #[derive(Default)]
@@ -51,55 +69,44 @@ pub struct Clicks {
     fresh: bool,
     idle_activity: bool,
 }
-/// Returns true when the cursor sits on our own Settings window, an owned child/dialog,
-/// or a popup menu belonging to this process (e.g. tray menu).
-fn is_own_ui_point(settings_hwnd: HWND) -> bool {
-    if settings_hwnd.is_invalid() {
+fn click_surface(class: &[u16], pid: u32, shell_pid: u32, own_pid: u32) -> bool {
+    if pid == 0 {
         return false;
     }
+    let is = |name: &str| class.iter().copied().eq(name.encode_utf16());
+    (pid == shell_pid && (is("Progman") || is("WorkerW")))
+        || (pid == own_pid && is("VoidEye.PreviewSurface.1"))
+}
+
+// Raw input arrives even when a different application owns the click.
+// Test the message point, including negative monitor coordinates. The root
+// of the Explorer icon list is a desktop host, unlike a folder or taskbar.
+fn desktop_click(settings_hwnd: HWND) -> bool {
     unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
+        let pos = GetMessagePos();
+        let hit = WindowFromPoint(POINT {
+            x: pos as i16 as i32,
+            y: (pos >> 16) as i16 as i32,
+        });
+        if hit.is_invalid() {
             return false;
         }
-        let hit = WindowFromPoint(pt);
-        if !hit.is_invalid() {
-            if hit == settings_hwnd || IsChild(settings_hwnd, hit).as_bool() {
-                return true;
-            }
-            let root = GetAncestor(hit, GA_ROOT);
-            if !root.is_invalid() {
-                if root == settings_hwnd || GetWindow(root, GW_OWNER).ok() == Some(settings_hwnd) {
-                    return true;
-                }
-                let mut cls = [0u16; 32];
-                let len = GetClassNameW(root, &mut cls);
-                if len == 6 && &cls[..6] == [b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'6' as u16, b'8' as u16] {
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(root, Some(&mut pid));
-                    if pid == GetCurrentProcessId() {
-                        return true;
-                    }
-                }
-            }
+        let root = GetAncestor(hit, GA_ROOT);
+        if root.is_invalid() || root == settings_hwnd {
+            return false;
         }
-        if IsWindowVisible(settings_hwnd).as_bool() && GetForegroundWindow() == settings_hwnd {
-            let mut wr = RECT::default();
-            if GetWindowRect(settings_hwnd, &mut wr).is_ok()
-                && pt.x >= wr.left
-                && pt.x < wr.right
-                && pt.y >= wr.top
-                && pt.y < wr.bottom
-            {
-                return true;
-            }
-        }
-        false
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(root, &mut class);
+        let mut pid = 0;
+        let mut shell_pid = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell_pid));
+        click_surface(&class[..len as usize], pid, shell_pid, GetCurrentProcessId())
     }
 }
 impl Clicks {
     pub fn reset(&mut self) {
-        self.response = Response::default();
+        self.response.clear_energy();
         self.fresh = false;
         self.idle_activity = false;
     }
@@ -126,15 +133,15 @@ impl Clicks {
         self.enabled = on;
         Ok(())
     }
-    fn buttons_with_filter(&mut self, flags: u16, ms: u32, ignore_ui: bool) {
+    fn buttons_with_filter(&mut self, flags: u16, ms: u32, blocked: bool) {
         const LEFT_DOWN: u16 = 1;
         // All button-down and wheel edges count as real activity for Original's
-        // autonomous episode. Only the left-down bit outside our own UI drives click anger.
+        // autonomous episode. Only left-down on the desktop or preview drives the effect.
         const ACTIVITY: u16 = 0x0d55;
         if self.enabled && flags & ACTIVITY != 0 {
             self.idle_activity = true;
         }
-        if self.enabled && !ignore_ui && flags & LEFT_DOWN != 0 {
+        if self.enabled && !blocked && flags & LEFT_DOWN != 0 {
             self.response.press(ms, self.recovery);
             self.fresh = true;
         }
@@ -160,11 +167,11 @@ impl Clicks {
             if read == size_of::<RAWINPUT>() as u32 && raw.header.dwType == RIM_TYPEMOUSE.0 {
                 let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
                 if flags != 0 {
-                    let ignore_ui = is_own_ui_point(settings_hwnd);
+                    let blocked = flags & 1 != 0 && !desktop_click(settings_hwnd);
                     self.buttons_with_filter(
                         flags,
                         windows::Win32::UI::WindowsAndMessaging::GetMessageTime() as u32,
-                        ignore_ui,
+                        blocked,
                     );
                 }
             }
@@ -173,6 +180,9 @@ impl Clicks {
     #[allow(dead_code)]
     pub fn receive(&mut self, l: LPARAM) {
         self.receive_filtered(l, HWND::default());
+    }
+    pub fn pulse(&self) -> ClickPulse {
+        self.response.pulse(unsafe { GetTickCount64() } as u32)
     }
     pub fn sample(&mut self, c: &crate::contracts::Config) -> (bool, f32) {
         if !self.enabled || self.failed {
@@ -183,7 +193,7 @@ impl Clicks {
         } else {
             // Observation for inactivity is not an implicit re-enable of the
             // real click effect; discard energy while the latter is disabled.
-            self.response = Response::default();
+            self.response.clear_energy();
             0.
         };
         let left = std::mem::take(&mut self.fresh);
@@ -205,6 +215,7 @@ pub struct Sample {
     pub idle: Duration,
     pub known: bool,
     pub stress: f32,
+    pub click_pulse: ClickPulse,
 }
 pub struct Cursor {
     xy: [i32; 2],
@@ -223,7 +234,7 @@ impl Cursor {
             speed: 0.,
         }
     }
-    pub fn poll(&mut self, now: Instant, click: (bool, f32)) -> Sample {
+    pub fn poll(&mut self, now: Instant, click: (bool, f32, ClickPulse)) -> Sample {
         if click.0 {
             self.last_motion = now;
         }
@@ -235,6 +246,7 @@ impl Cursor {
         };
         Sample {
             stress: click.1,
+            click_pulse: click.2,
             ..self.update(now, pos)
         }
     }
@@ -268,6 +280,7 @@ impl Cursor {
             idle: now.saturating_duration_since(self.last_motion),
             known: self.known,
             stress: 0.,
+            click_pulse: ClickPulse::default(),
         }
     }
 }
@@ -286,6 +299,22 @@ pub fn target(sample: Sample, monitor: &MonitorInfo, center: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_shell_desktop_and_own_preview_accept_clicks() {
+        let accepts = |name: &str, pid| {
+            click_surface(&name.encode_utf16().collect::<Vec<_>>(), pid, 11, 22)
+        };
+        assert!(accepts("Progman", 11));
+        assert!(accepts("WorkerW", 11));
+        assert!(accepts("VoidEye.PreviewSurface.1", 22));
+        for (name, pid) in [
+            ("Chrome_WidgetWin_1", 33), ("MozillaWindowClass", 33),
+            ("CabinetWClass", 11), ("Shell_TrayWnd", 11), ("#32768", 22),
+            ("WorkerW", 33), ("VoidEye.PreviewSurface.1", 33), ("", 0),
+        ] {
+            assert!(!accepts(name, pid), "{name}");
+        }
+    }
     #[test]
     fn ui_clicks_are_ignored_and_reset_clears_energy_before_next_desktop_click() {
         let mut clicks = Clicks::default();
@@ -331,6 +360,28 @@ mod tests {
         clicks.enable(HWND::default(), false, 1.).unwrap();
         assert_eq!(clicks.response.energy, 0.);
         assert!(!clicks.fresh);
+    }
+    #[test]
+    fn press_serial_tracks_even_saturated_edges_and_discards_reset_age() {
+        let mut clicks = Clicks::default();
+        clicks.enabled = true;
+        clicks.recovery = 1.;
+        for i in 0..40 {
+            clicks.buttons(1, 100 + i * 5);
+        }
+        let p = clicks.response.pulse(300);
+        assert_eq!(p.serial, 40);
+        assert_eq!(p.age_ms, Some(5));
+        clicks.buttons_with_filter(1, 301, true);
+        clicks.buttons(2, 302);
+        assert_eq!(clicks.response.pulse(302).serial, 40);
+        clicks.reset();
+        assert_eq!(clicks.response.pulse(302).serial, 40);
+        assert_eq!(clicks.response.pulse(302).age_ms, None);
+        clicks.buttons(1, 303);
+        assert_eq!(clicks.response.pulse(303).serial, 41);
+        assert_eq!(clicks.response.pulse(303).age_ms, Some(0));
+        clicks.enabled = false;
     }
     #[test]
     fn click_train_is_time_based_and_recovers() {
@@ -419,6 +470,7 @@ mod tests {
                 idle: Duration::ZERO,
                 known: true,
                 stress,
+                click_pulse: envelope.pulse(time),
             };
             let f = anim.frame(&m, &c, input, 1. / 120., 1.);
             if [108, 130, 154, 178, 202, 226, 250, 283, 333, 425, 506, 600].contains(&step) {
@@ -457,6 +509,7 @@ mod tests {
             idle: Duration::ZERO,
             known: true,
             stress: 0.,
+            click_pulse: ClickPulse::default(),
         };
         assert_eq!(target(s, &m, [0.5; 2]), [0., 0.]);
         s.xy = [6000, -3000];

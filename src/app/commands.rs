@@ -23,6 +23,10 @@ impl Runtime {
         let mut sync_ui = false;
         for cmd in self.ui.take_commands() {
             let old = self.config.clone();
+            let explicit_design = matches!(
+                &cmd,
+                UiCommand::SelectDesign(_) | UiCommand::SelectEyePack(_)
+            );
             let (reload_pack, mut refresh) = match self.apply_command(cmd, &old, now, &mut sync_ui)
             {
                 CommandEffect::Skip => continue,
@@ -59,6 +63,13 @@ impl Runtime {
                 for layer in &mut self.layers {
                     layer.anim.reset_transient_effects();
                 }
+            }
+            if explicit_design || old.design_key() != self.config.design_key() {
+                for layer in &mut self.layers {
+                    layer.repaint_pending = !self.preview;
+                    layer.occlusion_repaint_sent = false;
+                }
+                refresh = true;
             }
             if refresh || old != self.config {
                 self.performance.request_refresh();
@@ -152,16 +163,14 @@ impl Runtime {
             }
             UiCommand::CopyMaterialTo(key) => {
                 if self.active_pack.material_abi < 2 {
-                    self.ui
-                        .notify(tr(TextId::ErrAuthoredMaterialOnly));
+                    self.ui.notify(tr(TextId::ErrAuthoredMaterialOnly));
                     return CommandEffect::Skip;
                 }
                 let supported = key.strip_prefix("pack:").map_or(true, |id| {
                     self.packs.material_abi(id).is_ok_and(|abi| abi >= 2)
                 });
                 if !supported {
-                    self.ui
-                        .notify(tr(TextId::ErrTargetMaterial));
+                    self.ui.notify(tr(TextId::ErrTargetMaterial));
                     return CommandEffect::Skip;
                 }
                 match self.store.copy_material_to(&key, &self.config) {
@@ -204,8 +213,7 @@ impl Runtime {
                 if next.autostart != self.config.autostart {
                     if self.preview {
                         next.autostart = self.config.autostart;
-                        self.ui
-                            .notify(tr(TextId::ErrStartupMode));
+                        self.ui.notify(tr(TextId::ErrStartupMode));
                     } else if let Err(e) = config::set_autostart(&self.exe, next.autostart) {
                         next.autostart = self.config.autostart;
                         self.ui.notify(&lfmt!(

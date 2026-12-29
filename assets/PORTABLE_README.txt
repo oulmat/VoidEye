@@ -1,4 +1,4 @@
-VoidEye 0.1.1 — Windows x64 portable
+VoidEye 0.2.1 — Windows x64 portable
 
 ENGLISH
 1. Extract the entire folder to a writable local directory.

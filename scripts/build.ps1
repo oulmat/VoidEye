@@ -30,9 +30,16 @@ function Read-JsonHashtable([string]$path) {
  if(Test-Path -LiteralPath $receiptPath){
    try {$previous=Read-JsonHashtable $receiptPath;foreach($id in $previous.Keys){$receipt[$id]=$previous[$id]}}catch{Write-Warning 'Invalid previous stock-pack receipt; preserving unknown copies.'}
  }
- if(Test-Path -LiteralPath $examples){
-   Get-ChildItem -LiteralPath $examples -Directory|ForEach-Object{
-     $id=$_.Name;$from=$_.FullName;$to=Join-Path $eyes $id
+ # Only Vesper is a runtime pack. The other three sources are embedded by build.rs.
+ # Do not remove stale directories from older installations: they may hold user edits.
+ foreach($reserved in @('lacuna','noctiluca','rubric')){
+   if(Test-Path -LiteralPath (Join-Path $eyes $reserved)){
+     Write-Warning "Leaving legacy eyes/$reserved untouched. To load edits, copy it under a new ID and reload packs."
+   }
+ }
+ $localPackIds=@('vesper')
+ foreach($id in $localPackIds){
+     $from=Join-Path $examples $id;$to=Join-Path $eyes $id
      $known=$receipt[$id]
      $files=@('eye.hlsl','manifest.json')
      $same=$false
@@ -44,15 +51,14 @@ function Read-JsonHashtable([string]$path) {
        }
        if(!$same){Write-Warning "Preserving local eye pack '$id' (unknown or user-modified)."}
      }
-     if(!(Test-Path -LiteralPath $to)){Copy-Item -LiteralPath $from -Destination $to -Recurse;$same=$true}
-     elseif($same){foreach($file in $files){Copy-Item -LiteralPath (Join-Path $from $file) -Destination (Join-Path $to $file) -Force}}
+     if(!(Test-Path -LiteralPath $to)){New-Item -ItemType Directory -Path $to | Out-Null;$same=$true}
      if($same){
+       foreach($file in $files){Copy-Item -LiteralPath (Join-Path $from $file) -Destination (Join-Path $to $file) -Force}
        $receipt[$id]=@{}
        foreach($file in $files){$receipt[$id][$file]=(Get-FileHash -LiteralPath (Join-Path $to $file)).Hash}
      }
-   }
  }
- $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding utf8
+ @{vesper=$receipt['vesper']} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding utf8
  Copy-Item -LiteralPath (Join-Path $Root 'assets\PORTABLE_README.txt') -Destination (Join-Path $dist 'README.txt') -Force
  Get-Item -LiteralPath $exe | Select-Object FullName,Length
 } finally {Pop-Location}

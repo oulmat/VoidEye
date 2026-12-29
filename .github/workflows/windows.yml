@@ -1,4 +1,6 @@
 name: Windows CI
+run-name: >-
+  Windows CI / ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] '))) && 'skipped (targeted portable push)' || 'full Windows check' }}
 
 on:
   push:
@@ -9,11 +11,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-ci-${{ github.ref }}
+  # A skipped targeted workflow must not cancel a real Windows check.
+  group: >-
+    windows-ci-${{ github.ref }}-${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] '))) && 'portable-scope' || 'full' }}
   cancel-in-progress: true
 
 jobs:
   portable:
+    # Scope only explicitly targeted push commits on the port branch;
+    # manual runs, pull requests, and ordinary pushes still run Windows.
+    if: ${{ !((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:linux] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-arm64] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel] ')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/port/') && startsWith(github.event.head_commit.message, '[ci:macos-intel-runtime] '))) }}
     runs-on: windows-2025
     timeout-minutes: 45
     env:

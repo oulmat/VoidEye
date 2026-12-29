@@ -233,7 +233,7 @@ impl Runtime {
                 .click_sample(observing && !gaming, &self.config)
                 .unwrap_or_else(|e| {
                     self.ui.notify(&e);
-                    (false, 0.)
+                    (false, 0., crate::input::ClickPulse::default())
                 });
             // Suppress stale motion and input while every output is paused.
             let mouse = if observing {
@@ -245,6 +245,7 @@ impl Runtime {
 
             let device_failure = render_layers(
                 &mut self.layers,
+                self.desktop.surfaces(),
                 &mut self.performance,
                 self.gpu.as_ref(),
                 now,

@@ -1140,7 +1140,8 @@ float3 terminalEjectFX(float2 sv,float2 q) {
     float2 screenUV=sv/max(screen.xy,float2(1.,1.));
     float edgePad=min(min(screenUV.x,1.-screenUV.x),min(screenUV.y,1.-screenUV.y));
     float edgeDim=smoothstep(.0,.06,edgePad);
-    [branch] if(particleMeta.z==2. && particleMeta.x>.5) {
+    [branch] if(particleMeta.z==2.) {
+        if(particleMeta.x<=.5) return 0.;
         if(any(p<particleBounds.xy) || any(p>particleBounds.zw)) return 0.;
         float px=1./max(2.,.56*min(screen.x,screen.y)*eye.z);
         uint corner;
@@ -1195,322 +1196,293 @@ float3 terminalEjectFX(float2 sv,float2 q) {
     return saturate(lerp(col,float3(.88,1.,.94)*max(col.r,max(col.g,col.b)),saturate(leadSum*.8)));
 }
 
-// Void. Astronomical black hole (Gargantua relativistic tilt, selected from A/B comparison).
-// No biological eyelids or blinking. Moves as a cohesive 3D object following the cursor.
-// Dark unobtrusive cosmic backdrop with gravitational lensing & multi-size orbital particles.
-// All orbital phases are uptime-invariant (base exact-period omega + integrated material3.w).
-float3 voidPlasmaColor(float temp) {
-    float t=saturate(temp);
-    float3 deep=float3(.34,.045,.008);
-    float3 ember=float3(.88,.24,.025);
-    float3 mid=float3(1.00,.58,.10);
-    float3 hot=float3(1.00,.93,.70);
-    if(t<.34) return lerp(deep,ember,t/.34);
-    if(t<.70) return lerp(ember,mid,(t-.34)/.36);
-    return lerp(mid,hot,(t-.70)/.30);
-}
-float3 voidRestColor(float temp, float3 chalk) {
-    // At rest: deep slate-silver with faint cold-white starlight & whisper of warmth in inner ring
-    float t=saturate(temp);
-    float3 dimC=chalk*float3(.20,.21,.25);
-    float3 midC=chalk*float3(.60,.59,.62);
-    float3 hiC=lerp(chalk,float3(1.0,.96,.88),.35);
-    return t<.5 ? lerp(dimC,midC,t*2.) : lerp(midC,hiC,(t-.5)*2.);
-}
-float4 voidPlate(float2 p,float px,float lid) {
-    if(clock.z>=.995 || lid<.006) return float4(0,0,0,1);
-    float flex=saturate(shape.y), life=idleLife();
-    float collapse=smoothstep(.02,.96,saturate(shape.w));
-    float surge=smoothstep(.02,.96,shape.x>.0005?saturate(shape.x):collapse);
-    float plasmaWarmth=smoothstep(.03,.76,max(collapse,surge*.92));
-    float mg=saturate(flex+life+collapse+surge);
-    float t=clock.x*step(.0001,mg);
-    float3 chalk=saturate(color.rgb);
-    float a=max(.0014,px);
-    // Integrated event phase from animation.rs + exact integer-revolution base omega (TAU/16).
-    // NEVER multiplies t by collapse — completely uptime-invariant!
-    const float TAU=6.28318530718;
-    const float VOID_OMEGA=TAU/16.0;
-    float spin=t*VOID_OMEGA+material3.w*.92+collapse*.55;
-    float infall=t*(1.0/8.0)+material3.w*.30+surge*.38;
-    // Cohesive 3D whole-object tracking following cursor in every direction
-    float2 g=clamp(motion.xy,-1.,1.);
-    float depth=saturate(geometry.x+.15);
-    float2 bhCenter=g*float2(.48,.28);
-    float2 rel=p-bhCenter;
-    float rRaw=length(rel);
-    float fadeSleep=1.-smoothstep(.76,.995,clock.z);
-    // Very dark procedural cosmic dust & sparse micro-stars (desktop-friendly low luminance!)
-    // Inverse mapping: sample farther out to pull stars inward. The radial
-    // gradient gives compression and differential rotation, even in the far sky.
-    float impulse=smoothstep(.0,.98,clock.y)*smoothstep(.0,.32,shape.w);
-    float field=(.045+.955*impulse)*(.72+.28*depth)/(1.+.64*rRaw*rRaw);
-    float twist=field*.48;
-    float snLens,csLens; sincos(twist,snLens,csLens);
-    float2 ray=rel*csLens+float2(rel.y,-rel.x)*snLens;
-    float einsteinR=(.19+.11*collapse)*depth;
-    float lensPull=(einsteinR*einsteinR)/(rRaw*rRaw+.065);
-    float skyRadius=rRaw*(1.+.63*field)-min(.42,lensPull*(.42+.85*collapse)*(1.-impulse));
-    float2 lensedSky=bhCenter+ray*(skyRadius/max(rRaw,.0001));
-    // Subtle dark nebula wisps (luminance strictly <= ~15/255 in far field)
-    float wisp1=n2(lensedSky*float2(1.45,2.1)+float2(2.7,1.3)+float2(sin(t*TAU/64.),cos(t*TAU/64.))*.18*mg);
-    float wisp2=n2(lensedSky*float2(3.1,4.2)-float2(1.9,3.4)+wisp1*1.4);
-    float dustMask=smoothstep(.40,.84,wisp1*.62+wisp2*.38);
-    float nearBoost=exp2(-1.35*max(0.,rRaw-.45));
-    float farDim=saturate(1.-smoothstep(1.45,3.05,length(p*float2(.72,1.0))));
-    float3 bgCol=chalk*float3(.024,.026,.036)*dustMask*(.48+.95*nearBoost)*farDim;
-    bgCol+=voidPlasmaColor(.24)*plasmaWarmth*exp2(-2.2*max(0.,rRaw-.48))*dustMask*.065*farDim;
-    // Sparse pinpoint micro-stars deflected around the black hole by gravitational lensing
-    [branch] if(clock.w>.42) {
-        float2 starCell=floor(lensedSky*26.);
-        float sh=h2(starCell+13.7);
-        if(sh>.968) {
-            float2 sf=frac(lensedSky*26.)-.5-(float2(h2(starCell+3.1),h2(starCell+9.7))-.5)*.45;
-            // Tangential arcs trace the warped ray while retaining a pinpoint core.
-            float2 tangent=float2(-ray.y,ray.x)/max(.001,rRaw);
-            sf-=tangent*(dot(sf,tangent)*.72*field);
-            float starD=length(sf);
-            float twinkle=.72+.28*sin(t*(TAU/4.0)+sh*31.4);
-            float mag=pow(saturate((sh-.968)/.032),1.4)*twinkle;
-            // Stars near the Einstein radius brighten & stretch tangentially
-            float amp=1.0+1.8*exp2(-9.*abs(rRaw-einsteinR*2.0));
-            float starVal=exp2(-160.*starD*starD)*mag*amp*(.52+.48*field)*farDim;
-            bgCol+=lerp(chalk,float3(.82,.88,1.0),frac(sh*17.))*starVal;
-        }
-        // Second fainter deeper micro-star layer
-        float2 starCell2=floor(lensedSky*48.+7.3);
-        float sh2=h2(starCell2+29.1);
-        if(sh2>.974 && rRaw>.26) {
-            float2 sf2=frac(lensedSky*48.+7.3)-.5;
-            float s2=exp2(-210.*dot(sf2,sf2))*pow(saturate((sh2-.974)/.026),1.2)*.26*farDim;
-            bgCol+=chalk*s2;
-        }
-    }
-    // Fast early-out outside black hole gravitational influence (keeps 1080p GPU cheap!)
-    if(rRaw>1.65) {
-        return float4(saturate(bgCol*smoothstep(.006,.22,lid)*fadeSleep),1);
-    }
-    // Dynamic event horizon scale: shrinks & deepens into dramatic singularity on click!
-    float baseH=clamp(.16+.24*motion.z,.18,.31);
-    float horizonR=lerp(baseH,baseH*.66,collapse*.88);
-    // Perspective roll & viewing pitch follow cursor position coherently
-    float roll=-.22+g.x*.16*depth+.035*sin(t*VOID_OMEGA*.5)*flex;
-    float cs,sn; sincos(roll,sn,cs);
-    float2 rotD=float2(rel.x*cs+rel.y*sn,-rel.x*sn+rel.y*cs);
-    // Gravitational coordinate compression around the black hole cavity (stronger on singularity collapse!)
-    float r0=max(length(rotD),.0008);
-    float ang=atan2(rotD.y,rotD.x+1e-7);
-    float bendStrength=(.028+.055*collapse+.025*surge)*depth;
-    float radialPull=1.-min(.44,bendStrength/(r0*r0+.032));
-    float2 lensedD=rotD*radialPull;
-    // Gargantua relativistic tilt: bold inclined disk, strong top/bottom Einstein arches
-    float tilt=clamp(.22+.12*g.y*depth+.05*collapse+.025*sin(t*VOID_OMEGA*.5)*flex,.12,.42);
-    float outerDisk=lerp(1.02,1.24,surge*.65+collapse*.35);
-    float archGain=1.22;
-    float photonSharp=144.;
-    float2 diskP=float2(lensedD.x,lensedD.y/tilt);
-    float diskR=length(diskP);
-    float diskA=atan2(diskP.y,diskP.x+1e-7);
-    float logR=log(max(diskR,.07));
-    // Smooth swirling spiral plasma filaments (no wind-up aliasing, bounded pitch)
-    float p1=diskA+logR*2.7-spin*.95;
-    float p2=diskA+logR*1.8-spin*1.55+1.7;
-    float2 o1=float2(cos(p1),sin(p1));
-    float2 o2=float2(cos(p2),sin(p2));
-    float nA=n2(o1*1.45+float2(diskR*2.8,1.7));
-    float nB=n2(o2*2.25+float2(diskR*4.2,4.1));
-    float turb=saturate(.56*nA+.44*nB);
-    float bandA=sin(p1*2.0+nA*3.1+diskR*4.5)*.5+.5;
-    float bandB=sin(p2*3.0+nB*2.6+diskR*7.2)*.5+.5;
-    float fil=pow(saturate(.55*bandA+.45*bandB),1.55)*(.45+.55*turb);
-    float dustLane=smoothstep(.46,.84,n2(o2*1.85+float2(diskR*3.4-nA*.85,2.9)));
-    // Soft radial accretion envelope with luminous inner edge plunging near ISCO
-    float innerEdge=smoothstep(horizonR*1.04,horizonR*1.26,diskR);
-    float outerFade=1.-smoothstep(horizonR*2.0,outerDisk,diskR);
-    float diskEnv=innerEdge*outerFade*exp2(-1.65*max(0.,diskR-horizonR*1.24));
-    // Relativistic Doppler beaming: approaching side (-rotD.x) blazes much brighter & hotter!
-    float dopplerDir=g.x*.18-1.0;
-    float doppler=.24+1.16*pow(smoothstep(-.92,.78,rotD.x*dopplerDir),1.30);
-    // Volumetric rest appearance (clearly an inclined 3D black hole even calm, never a flat icon!)
-    float restGlow=.52+.48*plasmaWarmth;
-    float diskDensity=diskEnv*(.22+.60*turb+.88*fil)*(1.-.56*dustLane);
-    float diskLum=diskDensity*doppler*(.62+1.26*max(collapse,surge*.95))*restGlow;
-    float diskTemp=saturate(.12+.52*fil+.36*doppler*smoothstep(horizonR*2.5,horizonR*1.04,diskR));
-    // Real 3D occlusion: front half (rotD.y > 0) crosses in front of the black horizon shadow!
-    float frontMask=smoothstep(.018,.11,rotD.y);
-    float backMask=1.-frontMask;
-    // Upper & lower gravitationally lensed Einstein arches wrapping tightly over the shadow
-    float lPhase=ang-spin*.58;
-    float2 lOrb=float2(cos(lPhase),sin(lPhase));
-    float lN=n2(lOrb*1.75+float2(r0*3.6,2.4));
-    float lWisp=sin(lPhase*3.0+r0*7.5+lN*2.9)*.5+.5;
-    float lFil=pow(lWisp,1.45)*(.46+.54*lN);
-    float uRad=horizonR*(1.15+.09*smoothstep(-.25,.95,-rotD.y))+.026*(lN-.5)+.03*collapse*smoothstep(.0,1.,-rotD.y);
-    float lRad=horizonR*(1.11+.06*smoothstep(.0,.95,rotD.y))+.022*(lN-.5);
-    float archW=lerp(28.,18.,surge*.6);
-    float upperArc=smoothstep(-.08,.40,-rotD.y)*exp2(-archW*abs(r0-uRad))*(.42+.90*lFil)*exp2(-4.8*max(0.,r0-uRad));
-    float lowerArc=smoothstep(.06,.42,rotD.y)*exp2(-(archW+8.)*abs(r0-lRad))*(.30+.78*lFil)*exp2(-6.0*max(0.,r0-lRad));
-    float upperBridge=smoothstep(-.03,.28,-rotD.y)*exp2(-56.*abs(r0-horizonR*1.06))*(.55+.55*lN);
-    float arcLum=(upperArc+upperBridge*.92+.68*lowerArc)*doppler*archGain*(.48+1.18*max(collapse,surge*.9))*restGlow;
-    float arcTemp=saturate(.22+.52*lFil+.30*doppler);
-    // Crisp asymmetric photon ring right outside the event horizon
-    float crescentBias=.65+.45*doppler;
-    float photonRing=exp2(-photonSharp*abs(r0-horizonR*1.028))*crescentBias*(.86+.48*collapse+.12*pulseLife(1.4));
-    // Secondary faint Einstein deflection halo around entire gravitational well
-    float einsteinGlow=exp2(-12.*abs(r0-einsteinR*1.65))*plasmaWarmth*.24;
-    // O(1) Multi-size gravitational particles with short tangential motion trails & depth occlusion!
-    float pBack=0., pFront=0., pWarm=0.;
-    [branch] if(clock.w>.38 && r0>horizonR*.92 && r0<1.55) {
-        // Apply the same tidal field to orbital coordinates only. The disk,
-        // horizon and luminous shell retain their authored shape and timing.
-        float orbitPull=1.+field*.34;
-        // Family 1: Equatorial heated debris clumps (varied size, tangential velocity streaks, front/back)
-        float f1Bands=10.;
-        float f1R=diskR*orbitPull+infall*.55;
-        float f1Band=floor(f1R*f1Bands);
-        float f1Rad=max((f1Band+.5)/f1Bands,.22);
-        float f1Count=16.;
-        float f1A=diskA-twist-spin*(.85/pow(f1Rad,1.25));
-        float f1Sec=floor(f1A*f1Count/TAU);
-        float f1Id=wrapHash(f1Sec+f1Band*19.3,f1Count*f1Bands);
-        if(f1Id>.58 && diskR>horizonR*1.05 && diskR<outerDisk*1.12) {
-            float szSeed=h2(float2(f1Band+7.1,fmod(abs(f1Sec),f1Count)+3.7));
-            float pSz=lerp(.09,.28,szSeed);
-            // Faster inward motion lengthens tangential trail!
-            float trailStretch=lerp(1.0,.36,smoothstep(horizonR*2.4,horizonR*1.08,diskR)*(0.55+0.45*surge));
-            float dr=(frac(f1R*f1Bands)-.5);
-            float da=(frac(f1A*f1Count/TAU)-.5)*trailStretch;
-            float fade=smoothstep(horizonR*1.05,horizonR*1.25,diskR)*(1.-smoothstep(outerDisk*.86,outerDisk*1.12,diskR));
-            float pDot=exp2(-18.*(dr*dr+da*da)/max(pSz*pSz,.006))*fade*(.60+1.15*surge)*(.45+.75*doppler);
-            pBack+=pDot*backMask;
-            pFront+=pDot*frontMask;
-            pWarm=max(pWarm,smoothstep(horizonR*2.2,horizonR*1.12,diskR));
-        }
-        // Family 2: Inclined polar halo shards sweeping across front & behind shadow
-        [branch] if(clock.w>.52) {
-            float2 incD=float2(rotD.x*.82-rotD.y*.57,rotD.x*.57+rotD.y*.82);
-            float2 incP=float2(incD.x,incD.y/.40);
-            float incR=length(incP);
-            float incA=atan2(incP.y,incP.x+1e-7);
-            float iBands=8.;
-            float iR=incR*orbitPull+infall*.38;
-            float iBand=floor(iR*iBands);
-            float iRad=max((iBand+.5)/iBands,.24);
-            float iCount=14.;
-            float iA=incA-twist+spin*(.72/pow(iRad,1.15))+1.4;
-            float iSec=floor(iA*iCount/TAU);
-            float iId=wrapHash(iSec+iBand*13.7,iCount*iBands);
-            if(iId>.66 && incR>horizonR*1.12 && incR<1.26) {
-                float sz=lerp(.10,.24,h2(float2(iBand+31.3,fmod(abs(iSec),iCount)+17.1)));
-                float dr=frac(iR*iBands)-.5;
-                float da=(frac(iA*iCount/TAU)-.5)*lerp(.85,.42,surge);
-                float fade=smoothstep(horizonR*1.12,horizonR*1.32,incR)*(1.-smoothstep(.92,1.26,incR));
-                float iDot=exp2(-22.*(dr*dr+da*da)/max(sz*sz,.008))*fade*(.55+.95*surge);
-                float iFront=smoothstep(.02,.14,incD.y);
-                pBack+=iDot*(1.-iFront);
-                pFront+=iDot*iFront;
-                pWarm=max(pWarm,.62*smoothstep(horizonR*2.1,horizonR*1.16,incR));
-            }
-        }
-        // Family 3: Outer infalling cosmic motes curving into gravitational well (high quality LOD)
-        [branch] if(clock.w>.68) {
-            float mBands=7.;
-            float mR=r0*orbitPull+infall*.45;
-            float mBand=floor(mR*mBands);
-            float mCount=18.;
-            float mA=ang-twist-spin*(.50/max(r0,.32));
-            float mSec=floor(mA*mCount/TAU);
-            float mId=wrapHash(mSec+mBand*23.1,mCount*mBands);
-            if(mId>.72 && r0>horizonR*1.30 && r0<1.52) {
-                float dr=frac(mR*mBands)-.5;
-                float da=(frac(mA*mCount/TAU)-.5)*lerp(.95,.46,collapse);
-                float mFade=smoothstep(horizonR*1.30,horizonR*1.58,r0)*(1.-smoothstep(1.20,1.52,r0));
-                float mDot=exp2(-28.*(dr*dr+da*da)/.036)*mFade*(.45+.95*surge);
-                pBack+=mDot*.85;
-            }
-        }
-    }
-    // Compose color palette: monochrome-cool silver at rest -> blazing relativistic plasma on singularity click!
-    float3 diskCol=lerp(voidRestColor(diskTemp,chalk),voidPlasmaColor(diskTemp),plasmaWarmth)*diskLum;
-    float3 arcCol=lerp(voidRestColor(arcTemp,chalk),voidPlasmaColor(arcTemp),plasmaWarmth)*arcLum;
-    float3 photonTint=lerp(lerp(chalk,float3(.90,.94,1.0),.4),voidPlasmaColor(.92),plasmaWarmth*.88);
-    float3 partCol=lerp(lerp(chalk,float3(1.,.96,.90),.3),voidPlasmaColor(.52+.46*pWarm),plasmaWarmth);
-    float coreHalo=exp2(-7.5*max(0.,r0-horizonR*1.04))*max(.14,plasmaWarmth)*(.10+.18*nA);
-    // Deep pitch-black event horizon cavity with crisp anti-aliased edge
-    float shadow=ink(r0-horizonR,a*2.6);
-    float innerCore=ink(r0-horizonR*.78,a*2.2);
-    float3 bhCol=bgCol;
-    bhCol+=backMask*diskCol*1.05;
-    bhCol+=arcCol*.92;
-    bhCol+=lerp(chalk*.12,voidPlasmaColor(.30),plasmaWarmth)*coreHalo*(1.-shadow);
-    bhCol+=voidPlasmaColor(.45)*einsteinGlow*(1.-shadow);
-    bhCol+=partCol*pBack*1.12;
-    // Event horizon swallows back disk, arches & background stars!
-    bhCol=lerp(bhCol,float3(0,0,0),shadow);
-    // Front equatorial accretion bridge & foreground orbital debris cross IN FRONT of shadow
-    bhCol+=frontMask*diskCol*(.95-.08*collapse)*(1.-shadow*.82)*(1.-innerCore);
-    bhCol+=partCol*pFront*1.20*(1.-shadow*.72)*(1.-innerCore);
-    bhCol+=photonTint*photonRing*(.96+.28*plasmaWarmth);
+// Void. The shell lives in wallpaper space. Only the compact object, its
+// inclined disk and the origin of the light deflection follow the gaze.
+static const float VOID_TAU = 6.28318530718;
 
-    // === GRAVITATIONAL EYE SILHOUETTE (cosmic almond lensing shell + volumetric star-dust iris) ===
-    // No biological white sclera or flat drawn lids; rare calm gravitational pulse instead of blinking.
-    float gravPulse=pulseLife(0.92);
-    float eyeW=lerp(1.06,.78,collapse*.86);
-    float eyeH=lerp(.50,.33,collapse*.80)*(1.+.045*gravPulse);
-    float pinch=collapse*.20;
-    // Slight cosmic tilt linked smoothly to cursor tracking
-    float2 ep=rotD;
-    float exN=ep.x/max(eyeW,.25);
-    float eax=abs(exN);
-    // Almond envelope with elongated gravitational canthus tips pulling inward on click
-    float almondEnv=pow(saturate(1.-eax*eax),.72+pinch);
-    float upperY=-eyeH*almondEnv-.025*sin(exN*3.14159)*.35;
-    float lowerY= eyeH*almondEnv-.025*sin(exN*3.14159)*.35;
-    float lidDist=max(max(upperY-ep.y,ep.y-lowerY),eax-1.08);
-    float inEye=ink(lidDist,.11);
-    float rimBand=exp2(-26.*abs(lidDist))*smoothstep(1.14,.62,eax);
-    // Dark-matter wisp strands wrapping the upper/lower almond arches & trailing off both corners
-    // Use periodic orbital phase (period 32s, exact divisor of 7200s) for uptime invariance.
-    float2 sOrb=float2(cos(spin*0.5),sin(spin*0.5));
-    float archFlow=n2(float2(ep.x*3.6,ep.y*7.8+sin(ep.x*2.4)*1.2)+sOrb*.28);
-    float archFlow2=n2(float2(ep.x*6.8,ep.y*12.5-archFlow*1.5)-sOrb*.36);
-    float wispStrand=pow(saturate(.55*archFlow+.45*archFlow2),1.35);
-    float outerFolds=exp2(-9.5*max(0.,lidDist+.02))*smoothstep(.0,.09,lidDist+.06)*wispStrand*smoothstep(1.38,.55,eax);
-    float canthusFlare=exp2(-5.5*abs(ep.y))*exp2(-3.2*abs(eax-.98))*smoothstep(.50,1.02,eax)*(.42+.58*wispStrand);
-    // Volumetric cosmic iris nested between horizon and almond shell (seamlessly fused with accretion disk!)
-    // Use continuous integrated material3.w instead of multiplying spin (t) by collapse — uptime-invariant!
-    float irisOuterR=lerp(.58,.40,collapse*.72);
-    float irisRing=smoothstep(horizonR*1.04,horizonR*1.28,r0)*(1.-smoothstep(irisOuterR*.72,irisOuterR*1.22,r0))*inEye;
-    float irisSpin=ang+log(max(r0,.09))*lerp(1.4,3.8,collapse)-spin*.68-material3.w*.85-collapse*.95;
-    float2 irisOrb=float2(cos(irisSpin),sin(irisSpin));
-    float irisN1=n2(irisOrb*3.0+float2(r0*5.6,1.9));
-    float irisN2=n2(irisOrb*6.2+float2(r0*9.5,4.3)+sOrb*.45);
-    float irisFibers=pow(saturate(sin(irisSpin*9.0+irisN1*2.8)*.5+.5),1.7)*(.42+.58*irisN2);
-    float irisRing2=exp2(-28.*abs(r0-horizonR*1.52+.024*(irisN1-.5)))*(.45+.55*irisN2);
-    float irisDensity=irisRing*(.16+.62*irisFibers+.46*irisRing2)*(1.-.36*shadow);
-    // Subtle dark-matter nebula sclera filling the outer corners of the almond (NO white biological tissue!)
-    float cornerMask=saturate(inEye*(1.-smoothstep(horizonR*1.5,irisOuterR*1.35,r0)))*(1.-shadow);
-    float cornerSwirl=n2(float2(exN*4.2+log(max(r0,.12))*1.1,ep.y*5.4)+sOrb*.34);
-    float3 dmTint=lerp(chalk*float3(.22,.26,.36),voidPlasmaColor(.20),plasmaWarmth*.55);
-    float3 lensArcTint=lerp(lerp(chalk,float3(.82,.88,1.0),.42),voidPlasmaColor(.76),plasmaWarmth*.84);
-    float3 irisTint=lerp(voidRestColor(.38+.52*irisFibers,chalk),voidPlasmaColor(.30+.60*irisFibers),plasmaWarmth*.82);
-    // Smooth radial fade before rRaw=1.65 early-out eliminates any circular clipping arc!
-    float shellFade=smoothstep(1.62,1.12,rRaw);
-    // Integrate outer almond lensing arcs, corner dark-matter dust & volumetric cosmic iris
-    bhCol+=dmTint*cornerMask*(.10+.22*cornerSwirl)*(.55+.45*plasmaWarmth)*shellFade;
-    bhCol+=irisTint*irisDensity*(.54+.78*max(collapse,surge*.85))*(.58+.42*doppler)*shellFade;
-    bhCol+=lensArcTint*(rimBand*(.42+.38*plasmaWarmth+.10*gravPulse)+outerFolds*(.28+.34*plasmaWarmth)+canthusFlare*(.40+.55*plasmaWarmth))*shellFade;
-    // Soft luminous lensing sheen modulated by dark-matter wisps (feels curved & natural, not a vector line)
-    float rimCore=exp2(-48.*abs(lidDist-.006))*smoothstep(1.06,.45,eax)*(.48+.52*wispStrand);
-    bhCol+=lerp(float3(.80,.86,.98),voidPlasmaColor(.90),plasmaWarmth*.72)*rimCore*(.38+.42*plasmaWarmth)*shellFade;
-    // Suppress background strictly outside far gravitational field to keep desktop calm
-    float bhLuma=dot(bhCol,float3(.2126,.7152,.0722));
-    bhCol=bhCol/(1.0+.46*max(0.0,bhLuma-.62));
-    bhCol*=(1.+.12*color.w)*smoothstep(.006,.22,lid)*fadeSleep;
-    float4 rm=float4(saturate(irisRing+ink(r0-outerDisk,.15))*(1.-shadow),
-                     saturate(cornerMask+outerFolds),0.,
-                     ink(abs(r0-horizonR*1.04)-.045,.03)*(1.-shadow));
-    return float4(saturate(finishMaterial(bhCol,p,lensedD,px,rm,saturate(photonRing*.85+rimCore*.45))),1);
+float2 voidTurn(float2 v, float angle) {
+    float s,c; sincos(angle,s,c);
+    return v*c + float2(-v.y,v.x)*s;
+}
+
+float voidLine(float distance, float width) {
+    float q=distance/width;
+    return exp2(-q*q);
+}
+
+// A sparse lens-plane catalogue. Each cell has a permanent position and
+// luminosity. Broaden undersampled points instead of letting them wink out.
+float voidStars(float2 sky, float2 tangent, float scale, float px, float stretch, float density) {
+    float2 tile=sky*scale;
+    float2 id=floor(tile);
+    float seed=h2(id+1.91);
+    if(seed>density) return 0.;
+    float2 cell=frac(tile)-.5;
+    float2 v=cell-(float2(h2(id+2.7),h2(id+6.5))-.5)*.51;
+    v-=tangent*(dot(v,tangent)*stretch);
+    float mass=h2(id+7.82);
+    float size=.018+.035*mass*mass;
+    float w2=size*size+min(.006,px*px*scale*scale*.40);
+    float d=dot(v,v)/w2;
+    float star=exp2(-d)+.099*exp2(-d*.13);
+    float flare=exp2(-19.*length(v)-61.*min(abs(v.x),abs(v.y)));
+    float edge=1.-smoothstep(.38,.5,max(abs(cell.x),abs(cell.y)));
+    return edge*(star+.84*flare*smoothstep(.86,1.,mass))*(.19+mass*mass)*min(1.,1.4*size*size/w2);
+}
+
+// A particle's identity is its Lagrangian band and angular sector. Moving
+// the bands through the horizon advects the catalogue, never re-seeds it.
+// The derivative of log(radius) increases angular speed during infall.
+// Both clocks advance by whole multiples of 64 bands at their wrap points.
+float voidOrbit(float2 ray, float travel, float spin, float bands, float sectors,
+                float tide, float px, float density, bool moons) {
+    float r=length(ray);
+    float lane=r*bands+travel;
+    float b=floor(lane);
+    float radius=(b+.5-travel)/bands;
+    float a=atan2(ray.y,ray.x+1e-7)-spin+2.65*log(max(.12,radius+.09));
+    float arc=a*(sectors/VOID_TAU);
+    float2 id=float2(b,floor(arc));
+    id-=floor(id/float2(64.,sectors))*float2(64.,sectors);
+    float key=h2(id+bands);
+    if(key>density) return 0.;
+    float mag=h2(id+18.3);
+    float2 cell=frac(float2(lane,arc))-.5;
+    float edge=1.-smoothstep(.40,.5,max(abs(cell.x),abs(cell.y)));
+    float dr=(cell.x-(h2(id+3.1)-.5)*.52)/bands;
+    float da=(cell.y-(h2(id+8.8)-.5)*.32)*(VOID_TAU/sectors)*radius;
+    float2 q=float2(dr,da);
+    float size=(moons?.0017:.00085)*(1.+1.55*mag*mag);
+    float width=sqrt(size*size+px*px*.54);
+    [branch] if(moons && mag>.967) {
+        // The small dark satellite is lit from the focus, on its inward limb.
+        float rad=.010+.007*h2(id+2.453);
+        float d=length(q);
+        float rim=ink(d-rad,px);
+        float shade=ink(length(q-float2(.54,.18)*rad)-rad*.97,px);
+        return edge*(rim*(.053+.97*(1.-shade))+.085*voidLine(d-rad,.004))*saturate(rad/px);
+    }
+    // Finite, one-sided tail in the co-moving frame. Shorten it before a
+    // sector wall. At rest even the nearest points resolve as round stars.
+    float trail=min(.23*radius*VOID_TAU/sectors,(moons?.043:.024)*tide);
+    float back=clamp(-da,0.,trail);
+    float2 delta=q+float2(-.30,1.)*back;
+    float falloff=exp2(-dot(delta,delta)/(width*width)-3.4*back/max(trail,.0001));
+    float core=exp2(-dot(q,q)/(width*width));
+    float halo=exp2(-.09*dot(q,q)/(width*width));
+    return edge*(max(core,falloff*.72)+.12*halo)*(.24+mag*mag)*min(1.,1.45*size/width);
+}
+
+// Inverse ray map of the emitting annulus. The far face climbs over the
+// shadow, the near face is foreshortened below it. An inner, thinner image
+// winds around the photon orbit. All three are occulted by the same core.
+float voidAccretion(float2 dir, float r, float horizon, float angle, float tilt,
+                     float spin, float tide, float heat, float px, out float photon) {
+    float2 v=voidTurn(dir,angle);
+    float gap=r-horizon;
+    float beam=.46+.97*smoothstep(-.86,.94,-v.x);
+    float farFace=smoothstep(-.08,.43,-v.y);
+    float opening=tilt*(1.-.62*v.y);
+    float2 plane=float2(v.x,v.y/opening);
+    float slope=length(plane);
+    float nearLens=horizon*horizon/r;
+    float diskR=length(plane*float2(r-.66*nearLens,r-nearLens));
+    float orbit=atan2(plane.y,plane.x+1e-7);
+    float flareAngle=orbit-spin;
+    float2 co=float2(cos(flareAngle),sin(flareAngle));
+    float inner=horizon*1.13;
+    float outer=.99-.19*tide;
+    float mask=smoothstep(inner*.72,inner*1.12,diskR)*(1.-smoothstep(inner*1.14,outer,diskR));
+    float emission=0.;
+    [branch] if(mask>0.) {
+        // Correlated cloud banks and narrow, wound plasma striations.
+        float2 stream=voidTurn(co,log(max(.08,diskR))*2.7);
+        float cloud=n2(stream*2.7+float2(5.4*diskR,2.1));
+        float vein=n2(stream*4.2+float2(13.*diskR+cloud,8.4));
+        float rho=diskR+.025*(cloud-.5)+.013*(vein-.5);
+        float band=n2(float2(rho*38.,cloud+co.y*2.7));
+        float ripple=sin(138.*rho+3.*vein+2.*co.x);
+        float aa=saturate(1.31-95.*px*slope);
+        float filaments=lerp(.43,band*band+.41*smoothstep(.05,1.,ripple),aa);
+        float clumps=(.31+1.25*cloud)*(.25+1.11*vein);
+        float innerWall=voidLine(rho-inner*1.13,.024+px*slope);
+        float flame=smoothstep(.56,.84,cloud)*smoothstep(.44,.80,vein);
+        float grain=n2(stream*14.+float2(diskR*31.,cloud*4.));
+        emission=mask*(.07+clumps*(.21+1.08*filaments)+.51*innerWall+1.23*flame);
+        emission*=(.64+.42*farFace)*(.54+.84*lerp(.5,grain,aa));
+    }
+    float2 az=voidTurn(v,-spin*.5);
+    float flicker=n2(az*4.8+9.);
+    float caustic=.009+horizon*(.067+.19*farFace)*v.y*v.y;
+    float fold=voidLine(gap-caustic*(.90+.13*flicker),max(.0022,px)+.004*farFace);
+    float arch=exp2(-abs(gap-caustic)*49.)*(.21+.79*farFace);
+    float thin=max(.0021+.0017*flicker,px*.91);
+    photon=voidLine(gap-thin*1.17,thin)*(.48+.62*beam);
+    float near=exp2(-gap*76.);
+    // Hot foreshortened mid-plane and a cooler, translucent height profile.
+    float z=abs(v.y*r);
+    float planeFade=smoothstep(.036,.16,gap)*(1.-smoothstep(.34,1.05,r));
+    float equator=(.92*exp2(-151.*z)+.17*exp2(-24.*z))*planeFade;
+    float knots=smoothstep(.52,.92,flicker)*(.36+.64*farFace);
+    float light=emission+.37*fold+.18*arch+equator*(.61+.56*flicker);
+    light*=beam*(.9+.68*heat+.32*tide);
+    light+=(photon*1.09+near*.58)*(.30+.72*beam+.91*knots);
+    return light;
+}
+
+// Two fixed, pointed arches and their stratified outer filaments are sampled
+// through the same inverse tidal map as the gas. No gaze in the rest contour.
+float voidShell(float2 uv, float2 flow, float tide, float px, out float inside, out float glint) {
+    float2 e=voidTurn(uv,.19);
+    float x=e.x/1.055;
+    float y=e.y+.025*x*(1.-x*x);
+    float h=(.505-.021*y)*(1.-x*x)*(1.+.15*x*x);
+    float d=(abs(y)-h)*rsqrt(1.+x*x);
+    inside=ink(d,.046);
+    float uvY=lerp(d,y,smoothstep(.87,1.16,abs(x)));
+    float strand=n2(float2(x*4.6,uvY*10.+2.*y)+flow*.46);
+    float pool=n2(float2(x*10.+strand,uvY*24.+3.*y)-flow*.6);
+    float knot=n2(float2(x*23.,uvY*56.)+pool*1.8+flow*.71);
+    float rim=d+.016*(strand-.5)+.005*(pool-.5);
+    float width=max(.0024,.96*px);
+    float tip=1.-smoothstep(.82,1.055,abs(x));
+    float bias=.45+.59*smoothstep(-.37,.38,x*y*3.5);
+    float light=(.29+1.25*strand*pool+.24*knot)*(.65+.63*bias);
+    float glintA=voidLine(rim,width+.002*strand);
+    float glintB=voidLine(rim-.008-.027*strand*strand,width*.84);
+    glint=(glintA*1.08+glintB*(.16+.50*pool))*tip;
+    float corona=exp2(-abs(rim)*50.)*.44+exp2(-abs(rim)*13.)*.18;
+    float folds=d+.12*(strand-.5)+.048*(pool-.5);
+    float wisp1=voidLine(folds-.084,width+.002);
+    float wisp2=voidLine(folds+.064,width+.004);
+    float vapor=exp2(-abs(d)*9.)*(.025+.48*pool*pool*knot);
+    float silk=(wisp1*.32+wisp2*.21)*(.24+.76*knot)*tip;
+    float tail=exp2(-abs(y)*24.-abs(abs(x)-.955)*9.)*(.21+.53*pool);
+    return ((glint+corona*tip)*light+(silk+vapor)*(.46+.54*tip)+tail)*(.96+.52*tide);
+}
+
+float4 voidPlate(float2 p, float px, float lid) {
+    if(clock.z>=.995 || lid<.006) return float4(0,0,0,1);
+    float tide=saturate(clock.y);
+    // Exact half-extents in renderer::effect_scissor, with a soft black guard.
+    float2 box=.56*p/(float2(.66,.44)+float2(.48,.24)*tide);
+    float edge=lerp(dot(box*box,box*box),dot(box,box),.52);
+    [branch] if(edge>=1.) return float4(0,0,0,1);
+    float fade=(1.-smoothstep(.34,1.,edge))*smoothstep(.006,.22,lid)*(1.-smoothstep(.76,.995,clock.z));
+
+    // Measure the spring's displacement along the fixed axes of the shell.
+    // Ease into the inset ellipse without changing the bearing or moving the
+    // focus when the pupil contracts. At least .30 remains for a .284 shadow.
+    float2 g=motion.xy/max(1.,length(motion.xy));
+    float2 center=g*float2(.50,.21);
+    float reachRatio=length(voidTurn(center,.19)/float2(.49,.17));
+    float over=max(0.,reachRatio-.90);
+    center*=1.-over*over/(max(.001,reachRatio)*(.10+over));
+    float2 rel=p-center;
+    float r=length(rel);
+    float horizon=clamp(.157+.229*motion.z,.168,.284);
+    [branch] if(r<=horizon) return float4(0,0,0,1);
+    float2 dir=rel/r;
+    float gap=r-horizon;
+    float depth=saturate(geometry.x);
+    float heat=max(tide,smoothstep(.265,.78,max(shape.w,shape.x*.62)));
+    float energy=material3.w;
+    float t=clock.x;
+    float spin=t*(VOID_TAU/16.)+energy;
+    float2 flow=float2(cos(spin*.5),sin(spin*.5));
+    float density=saturate(effects.y);
+    float3 silver=lerp(color.rgb*float3(.91,.99,1.16),float3(.81,.88,1.),.32);
+    float3 flame=float3(1.37,.405,.056);
+    float3 lit=lerp(silver,flame,heat);
+    float3 gas=lerp(silver*float3(.45,.59,.84),float3(.98,.169,.020),heat);
+
+    // Inverse mapping: move a sample outwards and backwards along the orbit.
+    // The horizon is a fixed point. Radial magnification rises sharply near
+    // it, differential rotation winds the two lids into separate tidal arms.
+    float falloff=rcp(1.+2.65*gap*gap);
+    float drag=tide*falloff;
+    float deflect=drag*.585*gap/(gap+.096);
+    float twist=tide*1.51/(1.+16.*gap*gap);
+    float2 ray=voidTurn(dir,-twist);
+    float2 pulled=p+(ray-dir)*r+ray*deflect;
+    float aa=px*(1.+drag*.50);
+    float lens=(.80+.19*depth)*horizon*horizon/r;
+    float2 sky=center+ray*(r+deflect*.83-lens);
+    float2 tangent=float2(-ray.y,ray.x);
+    float lensArc=saturate(lens/r+.36*drag);
+    float3 rgb=0.;
+    float starlight=0.;
+    [branch] if(clock.w>.38) {
+        starlight=voidStars(sky,tangent,17.,aa,.63*lensArc,.11+.19*density);
+        [branch] if(clock.w>.62) {
+            float2 deep=center+voidTurn(dir,-.61*twist)*(r+.51*deflect-lens*.92);
+            starlight+=.49*voidStars(deep+3.46,tangent,37.,aa,.48*lensArc,.13+.14*density);
+        }
+    }
+    // A wide, irregular stream of gas and its dark lanes. The static outer sky
+    // only bends locally. The moving coordinate is periodic over the clock wrap.
+    float2 w=voidTurn(sky,.19);
+    float billow=n2(w*float2(2.7,4.6)+flow*.24);
+    float mist=n2(w*float2(5.8,11.3)+billow*2.7-flow*.44);
+    float cloud=smoothstep(.22,.91,.52*billow+.48*mist);
+    float reach=exp2(-3.8*abs(w.y+.11*sin(w.x*5.+billow)));
+    float grains=clock.w>.52 ? n2(w*float2(17.,29.)+float2(mist*3.1,billow)) : .5;
+    float lane=cloud*(.48+grains*grains*1.94);
+    rgb+=gas*lane*(.028+.15*reach)*(.32+.60*falloff+drag*1.11);
+    rgb+=lerp(float3(.82,.90,1.),lit,.40+.55*drag)*starlight*(.57+.89*lensArc);
+    float iris=0., inside=0., glint=0., photon=0.;
+    [branch] if(r<1.6) {
+        // Two inclined orbital families with independent drift, pitch and
+        // acceleration. Only phase is integrated; elapsed time never scales
+        // with click amplitude. The fade is in screen radius, before the cut.
+        float dust=0.;
+        float2 orbit=voidTurn(rel,.40);
+        float phase=energy/VOID_TAU;
+        float advect=t*(1./8.)+phase*6.;
+        float2 orbitP=orbit*float2(1.,1.28);
+        float2 innerP=voidTurn(rel,-.54)*float2(1.,1.68);
+        [branch] if(clock.w>.35) {
+            dust=voidOrbit(orbitP,advect,spin*.5,9.,24.,drag,px,.19+.29*density,true);
+            [branch] if(clock.w>.58) {
+                dust+=.76*voidOrbit(innerP,advect*2.,spin*.75,18.,40.,drag,px,.18+.21*density,false);
+            }
+        }
+        dust*=smoothstep(0.,.016,gap)*(1.-smoothstep(.82,1.58,r));
+        rgb+=dust*lerp(silver,float3(1.8,.95,.32),heat)*(.94+1.24*drag);
+    }
+    [branch] if(abs(pulled.x)<1.76 && abs(pulled.y)<1.25) {
+        float shell=voidShell(pulled,flow,tide,aa,inside,glint);
+        shell*=(1.-smoothstep(1.36,1.75,abs(pulled.x)))*(1.-smoothstep(.91,1.24,abs(pulled.y)));
+        rgb+=lit*shell+lerp(silver,float3(1.,.87,.39),heat)*glint*glint*.65;
+    }
+    [branch] if(r<1.28) {
+        float diskAngle=.38-.074*depth*g.x+.017*flow.y*shape.y;
+        float tilt=.139+.033*g.y*depth-.021*tide;
+        float disk=voidAccretion(dir,r,horizon,diskAngle,tilt,spin,tide,heat,px,photon);
+        // Long, varying-pitch streamlines wrap into the horizon. Acceleration
+        // shears the small structures more than the broad cloud underneath.
+        float2 stream=voidTurn(ray,1.85*log(r)-spin*.5);
+        float2 cloudUV=stream*float2(3.1,3.8)+float2(3.7*r,1.9*r);
+        float curl=n2(cloudUV);
+        float fibril=n2(stream*12.+float2(9.*r+curl*2.,6.1*r));
+        float vein=n2(stream*28.+float2(22.*r+fibril,19.*r+curl));
+        float swirl=pow(saturate(.49*curl+.34*fibril+.17*vein),3.);
+        iris=(1.-smoothstep(.38,1.16,r))*(.21+.79*inside);
+        float plume=(.08+.96*swirl)*(1.+.48*vein)*(.41+.72*drag);
+        float threads=smoothstep(.50,.90,curl)*fibril*fibril*(.16+.84*vein);
+        float grain=clock.w>.62 ? n2(stream*48.+float2(32.*r+vein,19.*r+curl)) : .5;
+        float detail=effects.x*saturate(1.33-94.*px/r);
+        rgb+=iris*(gas*plume+lit*threads*(.73+.87*tide))*(1.+detail*(grain-.5));
+        float flameTip=smoothstep(.55,1.52,disk);
+        rgb+=lerp(lit,lerp(silver,float3(1.55,.92,.35),heat),flameTip)*disk;
+        rgb+=lerp(silver,float3(1.,.96,.68),heat)*photon*.58;
+    }
+    // Tone map only emitted light. Apply the occultation after the optional
+    // surface material too, so no moon, thread or glint can light the cavity.
+    rgb=1.-exp2(-rgb*(1.56+.64*color.w));
+    float4 zones=float4(iris,inside,0.,ink(abs(gap-.018)-.034,.012));
+    rgb=finishMaterial(rgb,p,rel,px,zones,saturate(glint+photon));
+    return float4(saturate(rgb)*fade*smoothstep(0.,px,gap),1.);
 }
 
 // Distance to Corrupted's tilted eye socket perimeter (0.0 at rim, L/R/T/B).
@@ -1828,31 +1800,207 @@ float3 corruptedOutFX(float2 sv,float2 q,float lid,float power,bool boundedCalm)
     return outCol;
 }
 
-// Abyss. Infinite depth plunge: cold sapphire/violet multi-stratum helical chasm
-// (selected from A/B comparison). Zero VHS/glitch, zero orange accretion disk.
-float4 abyss(float2 p,float px,float lid) {
-    float flex=saturate(shape.y), life=idleLife();
-    float plunge=smoothstep(.02,.96,saturate(shape.w));
-    float lagPlunge=smoothstep(.02,.96,shape.x>.0005?saturate(shape.x):plunge);
-    float mg=saturate(flex+life+plunge+lagPlunge);
-    float t=clock.x*step(.0001,mg);
+// Abyss. Infinite vertical fall through an organic cold sapphire/violet chasm.
+// Zero VHS/glitch, zero wireframe grid, zero orange accretion disk, dark bottomless core.
+// Every fallDepth multiplier is dyadic/integer so modulo-1024 wrapping is strictly seamless.
+
+float2 abyssShaftCenter(float z,float fallDepth,float2 g,float bendAmp) {
     const float TAU=6.28318530718;
-    // Uptime-invariant seamless base rotation + integrated event vortex phase
-    float vortexPhase=t*(TAU/32.0)+material3.w*.85;
+    float w=1.0-exp(-z*.26);
+    float p1=z*.30-fallDepth*(TAU/16.0);
+    float p2=z*.19-fallDepth*(TAU/32.0)+1.73;
+    float2 sway=float2(sin(p1)*.58+cos(p2)*.36,cos(p1*.85+1.1)*.46+sin(p2*.9)*.28);
+    return (-g*float2(.20,.14)+sway*bendAmp)*w;
+}
+
+float abyssFbm(float2 p) {
+    float v=n2(p)*.58;
+    v+=n2(p*2.13+float2(4.7,9.2))*.28;
+    v+=n2(p*4.41+float2(11.3,3.8))*.14;
+    return v;
+}
+
+float3 abyssWallSample(
+    float2 v,float fov,float fallDepth,float fallSpeed,float portal,
+    float2 g,float bendAmp,float waveR,float waveFade,float waveRippleFreq,
+    float3 violet,float3 blue,float3 deepIndigo,float3 iceGlow,float px,
+    bool detailed,
+    out float outR,out float outZ,out float outWaveHit
+) {
+    const float TAU=6.28318530718;
+    // Two-step curved shaft projection for organic bending perspective
+    float r0=length(v);
+    float z0=fov/(max(r0,.045)+.13);
+    float2 c0=abyssShaftCenter(min(z0,12.0),fallDepth,g,bendAmp);
+    float2 v1=v-c0;
+    float r1=length(v1);
+    float z1=fov/(max(r1,.040)+.12);
+    float2 c1=abyssShaftCenter(min(z1,12.0),fallDepth,g,bendAmp);
+    float2 vc=v-lerp(c0,c1,.72);
+
+    float r=length(vc);
+    float ang=atan2(vc.y,vc.x+1e-7);
+    float z=fov/(max(r,.032)+.115);
+
+    // Impact shockwave physically pinches and ripples the cavern walls (sharp crest + dark trough)
+    float dWave=r-waveR;
+    float crest=exp(-dWave*dWave*85.0)*waveFade;
+    float trough=exp(-(dWave+.11)*(dWave+.11)*42.0)*waveFade;
+    float ripple=exp(-abs(dWave)*5.2)*sin(dWave*waveRippleFreq)*waveFade*step(dWave,.22);
+    float waveDisp=crest*.78-trough*.42+ripple*.32;
+
+    // Seamless periodic angular basis (no +/-PI seam)
+    float ca,sa; sincos(ang,sa,ca);
+    float zWorld=z+fallDepth*1.0+waveDisp;
+    // Subtle organic geological twist (never a flat 2D spiral)
+    float tw=z*.08-fallDepth*(TAU/64.0)+.20*sin(z*.32-fallDepth*(TAU/32.0));
+    float cTw,sTw; sincos(tw,sTw,cTw);
+    float2 rotA=float2(ca*cTw-sa*sTw,ca*sTw+sa*cTw);
+
+    // Perspective-aware longitudinal stretch intensifies with fallSpeed
+    float zStretch=lerp(.95,.30,fallSpeed);
+    float macroP=abyssFbm(rotA*2.35+float2(zWorld*zStretch*.25,fallDepth*.0625));
+    float fineN=detailed ? n2(rotA*6.4+float2(zWorld*zStretch*.50,-fallDepth*.125)) : macroP;
+
+    // Multi-harmonic carved cavern walls & engraved depth-pulled veins
+    float lobe5=.5+.5*sin(atan2(rotA.y,rotA.x+1e-7)*5.0+.52*sin(zWorld*(TAU/16.0))+1.8*(macroP-.5));
+    float lobe9=.5+.5*cos(ang*9.0-zWorld*(TAU/32.0)+.85*sin(zWorld*(TAU/32.0)));
+    float relief=saturate(lobe5*.42+lobe9*.26+macroP*.32);
+
+    // Carved longitudinal ridges and deep ink-black Abyss fissures
+    float veinCoord=ang*(10.0/TAU)+.26*(macroP-.5)+.065*sin(zWorld*(TAU/16.0));
+    float fissure=smoothstep(.03,.18,abs(frac(veinCoord)-.5));
+    float fiberAA=max(.04,.07+px*4.0+r*.035);
+    float fiber=groove(ang*(22.0/TAU)+.38*(macroP-.5)+.14*(fineN-.5),.095,fiberAA);
+    float fastStreak=groove(ang*(34.0/TAU)+.24*(macroP-.5),.075,fiberAA*1.15)*fallSpeed;
+
+    // Smooth, artifact-free overhanging strata rings (NO hard frac discontinuity!)
+    float st1=frac(zWorld*.75+.28*(macroP-.5)+.10*(lobe5-.5)); // 0.75 divides 1024
+    float st1Edge=sin(st1*3.14159265); // strictly 0 at both wrap ends!
+    float st1Lip=pow(saturate(sin(st1*3.14159265)),10.0);
+    float st1AO=lerp(.24,1.0,smoothstep(.0,.36,st1Edge));
+
+    float st2=frac(zWorld*1.50+.20*(lobe9-.5)-.18*(macroP-.5)); // 1.50 divides 1024
+    float st2Lip=pow(saturate(sin(st2*3.14159265)),14.0);
+    float st2AO=lerp(.45,1.0,smoothstep(.0,.30,sin(st2*3.14159265)));
+
+    float strataAO=st1AO*st2AO;
+    float shelfGlow=st1Lip*(.62+.42*relief)+st2Lip*.34*(.5+.5*fineN);
+
+    // Distance fog into infinite darkness (exponential, zero floor)
+    float fog=exp(-z*lerp(.27,.21,portal));
+    float nearMask=smoothstep(.16,.88,r);
+    float depthDim=fog*(.58+.42*nearMask);
+
+    // Cold organic Abyss palette matching resting eye (obsidian-indigo -> sapphire -> violet)
+    float tintMix=saturate(.28+.50*macroP+.22*sin(zWorld*(TAU/32.0)+ang*2.0));
+    float3 wallTint=lerp(blue,violet,tintMix);
+    float3 obsidian=deepIndigo*(.36+.82*relief)*strataAO;
+
+    float wallLum=(.08+.26*relief+.48*shelfGlow+.24*fiber*(.4+.6*relief)+.22*fastStreak*nearMask)*fissure*strataAO;
+    float3 col=lerp(obsidian,wallTint*(.26+.98*wallLum),saturate(.14+.82*shelfGlow+.58*relief*fissure));
+
+    // Crisp rim highlight along the engraved ridges & rushing strata lips
+    float sharpRim=shelfGlow*st1Lip*smoothstep(.35,.95,relief);
+    col+=lerp(blue,iceGlow,.45)*sharpRim*(.28+.34*fallSpeed)*strataAO;
+
+    // Impact deformation wave: dark compression trough + razor-crisp ice-sapphire crest
+    col*=lerp(1.0,.34,trough);
+    float waveLine=(crest*(.65+.95*relief+.55*st1Lip)+max(0.0,ripple)*.28*relief);
+    col+=lerp(blue,iceGlow,.68)*waveLine*.92;
+
+    // Rare localized deep subsurface flashes deep inside the chasm (cool, controlled, never white)
+    float flashCell=floor(fallDepth*.50);
+    float fSeed=h2(float2(flashCell,19.37));
+    float flashCycle=frac(fallDepth*.50);
+    float flashGate=step(.74,fSeed)*smoothstep(.04,.14,flashCycle)*exp(-max(0.0,flashCycle-.14)*10.0);
+    float flashZ=lerp(3.4,8.2,h2(float2(flashCell,43.1)));
+    float flashAng=(h2(float2(flashCell,71.9))*2.0-1.0)*3.14159265;
+    float angDist=abs(atan2(sin(ang-flashAng),cos(ang-flashAng)));
+    float zDist=z-flashZ;
+    float flash=flashGate*exp(-zDist*zDist*.55)*exp(-angDist*angDist*4.5)*smoothstep(.20,.65,portal);
+    col+=lerp(violet,blue,.45)*flash*(.38+.62*relief)*(.55+.45*st1Lip);
+
+    col*=depthDim*(1.0+.14*fallSpeed*nearMask);
+
+    // Smoothly darken into bottomless core using the SAME curved shaft coordinate `r` (zero detached marble!)
+    float coreDark=smoothstep(.10,.40,r);
+    col*=coreDark*coreDark;
+
+    outR=r;
+    outZ=z;
+    outWaveHit=crest;
+    return col;
+}
+
+float3 abyssParticles(
+    float2 v,float fallDepth,float fallSpeed,float portal,
+    float2 g,float bendAmp,float3 blue,float3 violet,float3 iceGlow
+) {
+    const float TAU=6.28318530718;
+    float3 acc=0.0;
+    // 4 parallax depth lanes cycling cleanly on dyadic/integer multiples of fallDepth
+    [loop] for(int lane=0;lane<4;lane++) {
+        float fl=float(lane);
+        float rate=float(lane+1)*.50; // 0.5, 1.0, 1.5, 2.0 (seamless mod 1024)
+        float phase=frac(fallDepth*rate+fl*.27);
+        float laneFade=smoothstep(.04,.20,phase)*(1.0-smoothstep(.78,.99,phase));
+        float2 cLane=abyssShaftCenter(lerp(5.5,.35,phase),fallDepth,g,bendAmp);
+        float2 vp=v-cLane;
+        float rp=length(vp);
+        float ap=atan2(vp.y,vp.x+1e-7);
+
+        float sectors=22.0+fl*8.0;
+        float aScaled=(ap/TAU+.5)*sectors;
+        float cell=floor(aScaled);
+        float af=frac(aScaled)-.5;
+
+        float cycle=fmod(floor(fallDepth*rate+fl*.27),512.0);
+        float h1=h2(float2(cell+fl*37.0,cycle*1.13+7.1));
+        float h2v=h2(float2(cell*1.71+fl*13.0,cycle*.73+23.4));
+        float present=step(.40-.20*fallSpeed,h1);
+
+        // Exponential radial acceleration mimics debris streaking rapidly past the viewer
+        float r0=(.13+.09*h2v)*exp(phase*2.95);
+        float streakLen=lerp(.016,.085+.24*fallSpeed,phase)*(.50+.70*h1);
+        float dr=(rp-r0)/max(streakLen,.008);
+        float rMask=exp(-dr*dr*4.8);
+
+        float jitterA=(h2v-.5)*.46;
+        float angularW=lerp(.060,.030,fallSpeed)/max(rp+.20,.24);
+        float da=(af-jitterA)/max(angularW,.010);
+        float aMask=exp(-da*da*3.6);
+
+        float mote=present*rMask*aMask*laneFade*smoothstep(.16,.34,rp);
+        float3 pCol=lerp(lerp(blue,violet,h2v),iceGlow,saturate(.28+.48*fallSpeed*phase));
+        acc+=pCol*mote*(.42+.62*fallSpeed)*lerp(.35,1.0,phase);
+    }
+    return acc;
+}
+
+float3 abyssOriginalEye(
+    float2 p,float px,float lid,float deformAmt,float flex,float t,
+    float3 violet,float3 blue,float3 deepIndigo,float2 g,
+    out float4 outRm,out float2 outSu,out float outGlint,out float outTide
+) {
+    const float TAU=6.28318530718;
+    float vortexPhase=t*(TAU/32.0);
     float x=p.x, ax=abs(x), a=max(.0016,px);
-    // Outer wave eyelid contour bends & stretches visibly under suction tension at climax!
-    float suctionPull=plunge*.085*smoothstep(.95,.0,ax);
+    float suctionPull=deformAmt*.085*smoothstep(.95,.0,ax);
     float wave=.022*flex*sin(t*.71+6*x)+.018*pulseLife(4.1)*sin(3*x+t*.37)
               +suctionPull*sin(x*5.2+vortexPhase*.8)*sign(p.y+.001);
-    float y=(p.y-.108*x+.046*sin(4*x)+wave)/(1.0+.14*plunge);
-    float arch=pow(saturate(1-.94*(x/(1.0+.07*plunge))*(x/(1.0+.07*plunge))),1.24);
-    float fullTop=-.382*arch*(1.0+.16*plunge), fullBot=.382*arch*(1.0+.16*plunge);
+    float y=(p.y-.108*x+.046*sin(4*x)+wave)/(1.0+.14*deformAmt);
+    float arch=pow(saturate(1-.94*(x/(1.0+.07*deformAmt))*(x/(1.0+.07*deformAmt))),1.24);
+    float fullTop=-.382*arch*(1.0+.16*deformAmt), fullBot=.382*arch*(1.0+.16*deformAmt);
     float crease=.048+.028*arch;
     float top=lerp(crease,fullTop,pow(lid,1.08));
     float bot=lerp(crease,fullBot,smoothstep(.0,.86,lid));
-    float edge=max(max(top-y,y-bot),ax-(1.0+.06*plunge));
-    float fullEdge=max(max(fullTop-y,y-fullBot),ax-(1.0+.06*plunge));
-    if(fullEdge>.28 || ax>1.28) return float4(0,0,0,1);
+    float edge=max(max(top-y,y-bot),ax-(1.0+.06*deformAmt));
+    float fullEdge=max(max(fullTop-y,y-fullBot),ax-(1.0+.06*deformAmt));
+    if(fullEdge>.28 || ax>1.28) {
+        outRm=float4(0,0,0,0); outSu=p; outGlint=0.0; outTide=0.0;
+        return float3(0,0,0);
+    }
     float tide=n2(p*6.8+float2(wave,flex*cos(.59*t))*.40);
     float flow=fullEdge*24+1.5*tide+.62*sin(x*8+flex*sin(t));
     float wick=groove(flow,.078,.055+a*14)*ink(fullEdge-.21*arch,a*3.5);
@@ -1860,11 +2008,8 @@ float4 abyss(float2 p,float px,float lid) {
         float plume=groove(flow*2.6+.58*sin(x*22+tide*6),.058,.11+px*20);
         wick+=.52*plume*ink(fullEdge-.19*arch,.034)*smoothstep(.22,.76,tide);
     }
-    float3 violet=saturate(color.rgb);
-    float3 blue=lerp(violet.bgr,float3(.08,.76,1.0),.88);
-    float3 deepIndigo=lerp(violet,blue,.45)*float3(.025,.040,.095);
     float3 col=lerp(violet,blue,tide)*wick*(.19+.56*tide);
-    col+=blue*(.54+.36*plunge)*exp2(-44*abs(fullEdge-.042))*arch;
+    col+=blue*(.54+.36*deformAmt)*exp2(-44*abs(fullEdge-.042))*arch;
     float4 rm=float4(0,0,ink(fullEdge-.21*arch,a*3.5),0); float2 su=p; float glint=0;
     float openMask=ink(edge,a*1.8)*smoothstep(.006,.035,lid);
     float shutPlate=ink(fullEdge,a*2)*(1-openMask);
@@ -1881,9 +2026,7 @@ float4 abyss(float2 p,float px,float lid) {
         float ir=.424;
         float2 d=lensCalm(p,travel,ir);
         float r0=length(d);
-        float2 g=clamp(motion.xy,-1.,1.);
-        // Stretched refractive sclera currents drawn inward toward the abyss throat
-        float pullWave=plunge*.12*exp2(-1.6*max(0.,r0-.35));
+        float pullWave=deformAmt*.12*exp2(-1.6*max(0.,r0-.35));
         float2 sUV=globeUV(p,travel*.52,1.)-normalize(d+1e-6)*pullWave*(.55+.45*sin(r0*10.-vortexPhase*2.2));
         float2 gNorm=p*float2(.88,1.25);
         float nz=sqrt(saturate(1-dot(gNorm,gNorm)));
@@ -1893,25 +2036,19 @@ float4 abyss(float2 p,float px,float lid) {
         float lidAO=smoothstep(.008,.18,-edge);
         float limbAO=1.-.56*exp2(-10.*max(0.,r0-1.));
         float3 sea=lerp(deepIndigo,lerp(violet,blue,tide)*(.26+.36*diffuse),saturate(.30+.48*sCur1+.26*sCur2)*tide)*lidAO*limbAO;
-        // 5-STRATUM RECEDING DEPTH TUNNEL (distinct parallax, inertia, twist & dark chasms!)
         float pr=clamp(.15+.52*motion.z,.16,.56);
-        float holeR=pr*lerp(1.0,.46,lagPlunge);
+        float holeR=pr*lerp(1.0,.46,deformAmt);
         float3 tunnelCol=deepIndigo*.25;
         float strataAlpha=0.;
-        // Periodically seamless angular sample coordinates (eliminates ±PI seam!)
         [loop] for(int k=0;k<5;k++) {
-            float fk=float(k)/4.0; // 0 = near outer rim, 1 = deepest throat
-            // Staggered inertia: outer rim reacts on plunge, deep strata trail & linger on lagPlunge!
-            float lk=lerp(plunge,lagPlunge,smoothstep(.0,.95,fk));
-            // Parallax overhang: deeper strata lag behind foreground gaze position
+            float fk=float(k)/4.0;
+            float lk=deformAmt;
             float2 kOffset=g*float2(.08,.06)*fk*(.38+.92*lk)+float2(0,.07*fk*lk);
             float2 kd=(d+kOffset);
             float kr=length(kd);
-            // Perspective suction warp: pulls radial layers deeper into throat!
             float rPersp=pow(max(kr,.02),lerp(1.0,.56,lk*fk));
             float ka=atan2(kd.y,kd.x+1e-7);
             float twist=vortexPhase*(.45+.75*fk)+lk*(1.1+2.2*fk)*log(max(kr,.08));
-            // Receding Helical Chasm (5 sculpted stepped dark-gapped funnel shelves)
             float bandOut=lerp(1.00,lerp(.30,.19,lk),fk);
             float bandIn=bandOut*lerp(.74,.62,lk*.5);
             float wobble=.045*(1.-.4*fk)*sin(ka*5.+twist*1.4)+.028*cos(ka*9.-twist*.9);
@@ -1919,7 +2056,6 @@ float4 abyss(float2 p,float px,float lid) {
             float outerRim=ink(rW-bandOut,.026+px*6);
             float innerCut=ink(rW-bandIn,.028+px*6);
             float shelf=outerRim*(1.-innerCut);
-            // Deeper dark chasm gap right beneath each foreground shelf lip for true depth drop
             float chasmAO=smoothstep(bandIn-.01,bandIn+.11,rW);
             float armN=7.+float(k)*1.;
             float swirlA=ka+twist*.52+.55*sin(rW*7.-vortexPhase*.5);
@@ -1935,17 +2071,15 @@ float4 abyss(float2 p,float px,float lid) {
             tunnelCol=lerp(tunnelCol,sCol,shelf*(1.-strataAlpha*.32));
             strataAlpha=saturate(strataAlpha+shelf*.82);
         }
-        // Dark receding bottom pit with subtle cold throat glow at peak plunge
-        float2 dPit=d+g*float2(.07,.05)*lagPlunge+float2(0,.07*lagPlunge);
+        float2 dPit=d+g*float2(.07,.05)*deformAmt+float2(0,.07*deformAmt);
         float hole=ink(length(dPit)-holeR,.020+px*5);
-        float throatRing=exp2(-28.*abs(length(dPit)-holeR*1.08))*lagPlunge*.65;
+        float throatRing=exp2(-28.*abs(length(dPit)-holeR*1.08))*deformAmt*.65;
         tunnelCol+=blue*throatRing*(1.-hole);
         tunnelCol*=1.-.992*hole;
-        float im=ink(r0-1.02*(1.0+.06*plunge),.06);
+        float im=ink(r0-1.02*(1.0+.06*deformAmt),.06);
         float3 eyeCol=lerp(sea,tunnelCol,im);
-        eyeCol+=blue*(.56+.40*plunge)*exp2(-38*abs(r0-.99*(1.0+.04*plunge)))*smoothstep(.0,.08,-edge);
+        eyeCol+=blue*(.56+.40*deformAmt)*exp2(-38*abs(r0-.99*(1.0+.04*deformAmt)))*smoothstep(.0,.08,-edge);
         eyeCol*=lerp(.40,1.,smoothstep(.004,.14,y-top));
-        // Watery refractive caustic crescent anchored strictly to FRONT glass (never sinks!)
         float2 gl=glassUV(p,travel,ir);
         float causticArc=exp2(-56.*abs(length(gl*float2(1.05,1.0))-.78))*smoothstep(.10,.66,-gl.y)*smoothstep(-.38,.22,-gl.x);
         float subArc=exp2(-72.*abs(length((gl+float2(.26,.34))*float2(1.0,1.18))-.16))*smoothstep(-.15,.45,-gl.y-.32);
@@ -1956,7 +2090,204 @@ float4 abyss(float2 p,float px,float lid) {
         su=lerp(sUV,d*ir,im);
         col=lerp(col,eyeCol,openMask);
     }
-    return expose(finishMaterial(col*(.72+.68*color.w)*(1.-effects.x*.32*(1.-tide)),p,su,px,rm,glint),lid);
+    outRm=rm; outSu=su; outGlint=glint; outTide=tide;
+    return col*(.72+.68*color.w)*(1.-effects.x*.32*(1.-tide));
+}
+
+float4 abyss(float2 p,float px,float lid) {
+    float flex=saturate(shape.y), life=idleLife();
+    float portal=saturate(shape.w);
+    float fallSpeed=saturate(shape.x);
+    float brakeTension=clock.y<-.0005?saturate(-clock.y):0.0;
+    float impactU=clock.y>.0005?saturate(clock.y):0.0;
+    float fallDepth=material3.w;
+    bool activeFall=portal>.002 || fallSpeed>.002 || brakeTension>.002 || impactU>.002;
+    float mg=saturate(flex+life+portal+fallSpeed+brakeTension+impactU);
+    float t=clock.x*step(.0001,mg);
+    const float TAU=6.28318530718;
+
+    float3 violet=saturate(color.rgb);
+    float3 blue=lerp(violet.bgr,float3(.08,.76,1.0),.88);
+    float3 deepIndigo=lerp(violet,blue,.45)*float3(.025,.040,.095);
+    float3 iceGlow=lerp(blue,float3(.76,.94,1.0),.72);
+    float2 g=clamp(motion.xy,-1.,1.);
+
+    // Exact original Abyss eye fast-path (unchanged silhouette, 5-stratum chasm & optics).
+    if(!activeFall) {
+        float4 rm0; float2 su0; float glint0; float tide0;
+        float3 col0=abyssOriginalEye(p,px,lid,0.0,flex,t,violet,blue,deepIndigo,g,rm0,su0,glint0,tide0);
+        return expose(finishMaterial(col0,p,su0,px,rm0,glint0),lid);
+    }
+
+    // ---- ACTIVE INFINITE FALL ----
+    // Dynamic maximum screen radius ensures zero clipping on any aspect ratio, eye pos, or size.
+    float scalePx=max(2.0,min(screen.x,screen.y)*eye.z);
+    float2 cornerPx=max(eye.xy*screen.xy,(1.0-eye.xy)*screen.xy);
+    float maxScreenR=length(cornerPx)/(.56*scalePx);
+
+    float openT=smoothstep(.0,.52,portal);
+    float swallowT=smoothstep(.36,.96,portal);
+    float portalR=lerp(.95,maxScreenR*1.24,pow(max(swallowT,.0001),1.55));
+
+    float yStretch=1.0+.82*openT+.48*swallowT;
+    float xStretch=1.0+.28*openT+.24*swallowT;
+
+    // Smooth blend between the exact original Abyss eye and the infinite-fall tunnel.
+    float tunnelMix=smoothstep(.06,.62,portal);
+    float eyeDeform=smoothstep(.0,.48,portal);
+    float eyeScale=1.0+.42*smoothstep(.04,.60,portal);
+
+    // Early black return safely clears stretched eyelids, original eye tips, and portal rim.
+    float rRaw=length(p);
+    float safeBound=max(portalR,max(1.38*xStretch,1.38*eyeScale))+.52;
+    if(portal<.92 && rRaw>safeBound) return float4(0,0,0,1);
+
+    // Exact original Abyss eye (used during opening & recovery; skipped at full immersion).
+    float3 origCol=0.0; float4 origRm=0.0; float2 origSu=p; float origGlint=0.0; float origTide=0.0;
+    [branch] if(tunnelMix<.999) {
+        origCol=abyssOriginalEye(p/eyeScale,px/eyeScale,lid,eyeDeform,flex,t,violet,blue,deepIndigo,g,origRm,origSu,origGlint,origTide);
+        if(tunnelMix<=.001) {
+            return expose(finishMaterial(origCol,p,origSu,px,origRm,origGlint),lid);
+        }
+    }
+
+    float a=max(.0016,px);
+    float angRaw=atan2(p.y,p.x+1e-7);
+    float2 pDir=float2(cos(angRaw),sin(angRaw));
+    float vortexBase=t*(TAU/32.0)+fallDepth*(TAU/32.0);
+
+    // Organic stretched eyelid contour morphing smoothly into a billowing portal mouth
+    float x=p.x;
+    float wave=.022*flex*sin(t*.71+6*x)+.018*pulseLife(4.1)*sin(3*x+t*.37);
+    float y=(p.y-.108*x+.046*sin(4*x)+wave)/yStretch;
+    float xs=x/xStretch;
+    float arch=pow(saturate(1.0-.94*xs*xs),1.24);
+    float fullTop=-.382*arch*(1.0+.26*openT), fullBot=.382*arch*(1.0+.26*openT);
+    float crease=.048+.028*arch;
+    float top=lerp(crease,fullTop,pow(lid,1.08));
+    float bot=lerp(crease,fullBot,smoothstep(.0,.86,lid));
+    float eyeEdge=max(max(top-y,y-bot),abs(xs)-1.0);
+
+    float rimN=n2(pDir*3.2+float2(fallDepth*.125,vortexBase*.15));
+    float rimNoise=(.055*sin(angRaw*5.0+vortexBase*.9)+.038*cos(angRaw*9.0-fallDepth*(TAU/16.0))+.045*(rimN-.5))*(1.0-.35*swallowT);
+    float circleEdge=(rRaw-portalR+rimNoise*.85);
+
+    float morphW=smoothstep(.16,.62,portal);
+    float portalEdge=lerp(eyeEdge,circleEdge,morphW);
+    float portalMask=lerp(ink(portalEdge,.045+a*3.0),1.0,smoothstep(.90,.98,portal));
+
+    // Outer organic wispy tendrils trailing off the expanding eye/portal lip
+    float rimBand=exp2(-26.0*abs(portalEdge-.022))*(1.0-smoothstep(.88,.98,portal));
+    float tide=n2(p*6.2+float2(fallDepth*.0625,flex*.3));
+    float outerTendril=groove(portalEdge*18.0+1.4*tide+.55*sin(angRaw*6.0-fallDepth*(TAU/32.0)),.085,.065+a*12.0)*ink(portalEdge-.26,.04+a*4.0)*(1.0-smoothstep(.86,.97,portal));
+    float3 col=lerp(violet,blue,tide)*outerTendril*(.24+.58*tide);
+    col+=lerp(blue,iceGlow,.35)*(.68+.38*portal)*rimBand;
+
+    // Perspective compression for braking tension and impact shockwave
+    float impactStrength=saturate(.28+.72*smoothstep(.08,.92,portal));
+    float impactCompress=impactU>0.0
+        ? impactStrength*(exp(-3.8*impactU)*(.30+.70*smoothstep(.0,.07,impactU))-.24*exp(-4.8*impactU)*sin(impactU*15.0))*(1.0-smoothstep(.86,1.0,impactU))
+        : 0.0;
+    float totalCompress=.28*brakeTension+impactCompress;
+    float fov=lerp(1.18,2.42,portal)*(1.0-.36*totalCompress);
+
+    float waveR=lerp(.08,maxScreenR*1.38,pow(max(impactU,.0001),.72));
+    float waveFade=impactU>0.0
+        ? impactStrength*(1.0-smoothstep(.76,1.0,impactU))*smoothstep(.0,.05,impactU)
+        : 0.0;
+    float waveRippleFreq=lerp(28.0,17.0,impactU);
+    float bendAmp=lerp(.05,.13,portal)*(1.0-.35*brakeTension);
+
+    float2 vBase=p*(1.0-.16*portal*(1.0-swallowT));
+
+    float3 tunnelCol=0.0;
+    float outR=0.0, outZ=0.0, outWave=0.0;
+    float glint=0.0;
+    float4 rmOut=float4(0,0,rimBand,0);
+    float3 finalCol=col*(.72+.68*color.w)*(1.-effects.x*.32*(1.-tide));
+    float2 finalSU=p;
+    [branch] if(portalMask>.001) {
+        tunnelCol=abyssWallSample(
+            vBase,fov,fallDepth,fallSpeed,portal,g,bendAmp,
+            waveR,waveFade,waveRippleFreq,
+            violet,blue,deepIndigo,iceGlow,px,true,
+            outR,outZ,outWave
+        );
+
+        // Tight, clean local radial motion blur: stronger on fast outer walls, crisp near center
+        [branch] if(fallSpeed>.08 && clock.w>.45) {
+            float blurAmt=smoothstep(.20,1.25,outR)*fallSpeed*(.028+.028*swallowT);
+            float3 blurAcc=tunnelCol*1.65;
+            float wSum=1.65;
+            [loop] for(int bi=1;bi<=3;bi++) {
+                float fb=float(bi)/3.0;
+                float br,bz,bw;
+                float3 bs=abyssWallSample(
+                    vBase*(1.0+blurAmt*fb),
+                    fov,fallDepth,fallSpeed,portal,g,bendAmp,
+                    waveR,waveFade,waveRippleFreq,
+                    violet,blue,deepIndigo,iceGlow,px,false,
+                    br,bz,bw
+                );
+                float wb=exp(-fb*fb*1.8)*.75;
+                blurAcc+=bs*wb;
+                wSum+=wb;
+            }
+            tunnelCol=blurAcc/wSum;
+        }
+
+        // 3 carved dark overhanging chasm strata rushing exponentially outward (strong depth parallax)
+        float overhangLight=0.0;
+        float overhangShade=1.0;
+        float3 overhangTint=blue;
+        [loop] for(int j=0;j<3;j++) {
+            float fj=float(j);
+            float u=frac(fallDepth*.25+fj/3.0); // 0.25 divides 1024 seamlessly
+            float rShell=.14*exp(u*3.22);
+            float shellFade=smoothstep(.06,.20,u)*(1.0-smoothstep(.80,.98,u));
+            float2 cS=abyssShaftCenter(lerp(5.2,.30,u),fallDepth,g,bendAmp);
+            float2 vs=vBase-cS;
+            float rs=length(vs);
+            float angs=atan2(vs.y,vs.x+1e-7);
+            float jSeed=fj*2.0943951;
+            float rimJ=n2(float2(cos(angs),sin(angs))*3.1+float2(fj*4.1,fallDepth*.0625))-.5;
+            float shapeRim=.065*sin(angs*5.0+jSeed-fallDepth*(TAU/32.0))
+                          +.042*cos(angs*8.0-jSeed*1.3+fallDepth*(TAU/64.0))
+                          +.055*rimJ;
+            float distS=rs-(rShell+shapeRim*rShell*.85);
+            // Dark cavern occlusion shadow behind each jagged overhang + thin cold grazing rim
+            float underAO=lerp(.24,1.0,smoothstep(-.14*rShell,.08*rShell,distS));
+            float rimT=exp2(-26.0*abs(distS)/max(rShell*.18,.032))*shellFade;
+            float edgeVar=.42+.58*saturate(.5+.5*sin(angs*5.0+fallDepth*(TAU/16.0)+jSeed)+.4*rimJ);
+            overhangShade*=lerp(1.0,underAO,shellFade*.72);
+            float addL=rimT*(.24+.42*fallSpeed)*edgeVar*lerp(.35,1.0,u);
+            overhangLight+=addL;
+            overhangTint=lerp(overhangTint,lerp(violet,iceGlow,.34*u+.26*fallSpeed),saturate(addL));
+        }
+        tunnelCol=tunnelCol*overhangShade+overhangTint*overhangLight;
+
+        // Accelerating streams of fine cold particles & radial speed streaks
+        float3 motes=abyssParticles(vBase,fallDepth,fallSpeed,portal,g,bendAmp,blue,violet,iceGlow);
+        tunnelCol+=motes;
+
+        // Unified bottomless core falloff along the SAME curved shaft coordinate `outR` (never detached!)
+        float coreFalloff=smoothstep(.085,.34+.06*portal,outR);
+        tunnelCol*=coreFalloff*coreFalloff;
+
+        // Subtle braking vignette
+        tunnelCol*=1.0-.18*brakeTension*smoothstep(.25,1.3,outR);
+        finalCol=lerp(col,tunnelCol,portalMask)*(.78+.64*color.w)*(1.0-effects.x*.20*(1.0-smoothstep(.1,.7,portal)));
+        finalSU=vBase;
+        rmOut=float4(portalMask*coreFalloff,0,rimBand*(1.0-portalMask),outWave*portalMask);
+    }
+
+    // Composite exact original Abyss eye into the infinite-fall tunnel during opening/recovery.
+    finalCol=lerp(origCol,finalCol,tunnelMix);
+    rmOut=lerp(origRm,rmOut,tunnelMix);
+    finalSU=lerp(origSu,finalSU,tunnelMix);
+    glint=origGlint*(1.0-tunnelMix);
+
+    return expose(finishMaterial(finalCol,p,finalSU,px,rmOut,glint),lid);
 }
 
 // Approximate the eye's silhouette only for FX masks. Actual lid contours,
@@ -2158,21 +2489,26 @@ float4 PSMain(float4 sv:SV_Position):SV_Target {
     float corruptBurstFade=corruptBurst ? smoothstep(.04,.14,max(shape.w,max(clock.y,particleMeta.y))) : 0.;
     float corruptOutPower=corruptBurst ? saturate(effects.z)*saturate(max(shape.w*1.12,max(clock.y*1.25,particleMeta.y)))*lerp(.35,1.,corruptBurstFade)
                                        : (corruptOn ? saturate(effects.z)*saturate(.28+clock.y*1.1+shape.w) : 0.);
-    bool termEjectOn=(particleMeta.z==2. && particleMeta.x>.5) ||
+    bool termEjectOn=particleMeta.z==2. ? particleMeta.x>.5 :
                      ((shape.w>.015 || material3.w>.015) && eye.w>.08);
-    // Void: fullscreen cosmic black hole (routed before normal eye box early-out!)
+    // Void's local tide extends beyond the normal eye box during a click.
     if(preset==3) {
         if(clock.z>=.995 || eye.w<.006) return float4(0,0,0,1);
         return voidPlate(q/.56,1/(.56*scale),saturate(eye.w));
     }
-    // Abyss: allow modest expanded scissor during plunge/recovery
-    bool abyssActive=preset==5 && clock.z<.995 && eye.w>.006 && (shape.w>.015 || shape.x>.015);
+    // Abyss: calm eye stays inside normal scissor; active portal/fall/impact renders fullscreen
+    // without VHS artifacts or edge clipping.
+    if(preset==5) {
+        if(clock.z>=.995 || eye.w<=.006) return float4(0,0,0,1);
+        bool abyssActive=shape.w>.008 || shape.x>.008 || abs(clock.y)>.008;
+        if(!abyssActive && (abs(q.x)>.66 || abs(q.y)>.44)) return float4(0,0,0,1);
+        return abyss(q/.56,1/(.56*scale),saturate(eye.w));
+    }
     float3 ejected=0.;
     [branch] if(crtOn && termEjectOn) ejected=terminalEjectFX(sv.xy,q);
     bool inNormal=abs(q.x)<=.66 && abs(q.y)<=.44;
-    bool inAbyss=abyssActive && abs(q.x)<=.78 && abs(q.y)<=.56;
     bool inCorruptEye=corruptOn && abs(q.x)<=.69 && abs(q.y)<=.46;
-    [branch] if (!inNormal && !inAbyss && !inCorruptEye) {
+    [branch] if (!inNormal && !inCorruptEye) {
         if(crtOn) {
             float3 bg=terminalCRT(sv.xy);
             bg=max(bg,ejected);
@@ -2239,7 +2575,6 @@ float4 PSMain(float4 sv:SV_Position):SV_Target {
         else if(preset==1) frame=crimson(p,pixel,lid);
         else if(preset==2) frame=terminal(p,pixel,lid,false,0.,0.);
         else if(preset==4) frame=corrupted(p,pixel,lid);
-        else frame=abyss(p,pixel,lid);
     }
     if(stormOn) {
         float2 mask=originalFxMask(p,lid,shape.y);
